@@ -12,16 +12,12 @@ dependencies = [
     "s3fs>=2026.9.0",
     "uvicorn[standard]>=0.56.0",
     "zarr>=3",
-]
-
-[project.optional-dependencies]
-dask = [
+    "xarray>=2026.12.0",
     "dask[array]>=2026.11.0",
 ]
 
 [dependency-groups]
 dev = [
-    "dask[array]>=2026.11.0",
     "pytest>=9.2.0",
 ]
 

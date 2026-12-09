@@ -184,3 +184,30 @@ def test_client_streaming_and_lazy(live_http, tmp_path):
     target = oz.create(name="mip", axes="yx", shape=[70, 90], chunks=[32, 32])
     da.store(mip.rechunk((32, 32)), target.levels[0], lock=False)  # concurrent PUTs
     assert np.array_equal(target[...], full[0].max(axis=0))
+
+
+def test_client_xarray(live_http):
+    from ome_zarr_api import Client
+
+    oz = Client(http=live_http)
+    image = oz.create(name="xr", axes="czyx", shape=[2, 4, 40, 60], chunks=[1, 1, 16, 16],
+                      scale=[1, 2.0, 0.5, 0.25], levels=2)
+    full = np.random.default_rng(1).integers(0, 1000, size=image.shape, dtype="uint16")
+    image[...] = full
+
+    requests = []
+    live_http.event_hooks = {"request": [requests.append], "response": []}
+    cells = image.to_xarray()
+    assert cells.dims == ("c", "z", "y", "x") and cells.shape == image.shape
+    assert list(cells.c.values) == [0, 1]
+    assert cells.z.values.tolist() == [0.0, 2.0, 4.0, 6.0] and cells.z.attrs["units"] == "micrometer"
+
+    # select in physical units, still lazy
+    sub = cells.sel(c=1, z=4.1, method="nearest").sel(y=slice(5.0, 9.75))
+    assert requests == []
+    assert np.array_equal(sub.values, full[1, 2, 10:20])
+
+    # level 1: same physical extent, coarser spacing
+    coarse = image.levels[1].to_xarray()
+    assert coarse.y.values[1] == 1.0 and coarse.shape == (2, 4, 20, 30)
+    assert np.array_equal(coarse.sel(c=0, z=0).values, full[0, 0, ::2, ::2])

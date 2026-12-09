@@ -116,7 +116,7 @@ curl -X PATCH localhost:8000/images/cells -H 'content-type: application/json' \
 The package ships a client, `ome_zarr_api.Client`. It uses the same pydantic models as the server, so you work with objects instead of URLs, query strings, headers and bytes. Images and pyramid levels index like numpy arrays and return numpy arrays.
 
 ```bash
-uv add "ome-zarr-api[dask] @ git+https://github.com/adamrtalbot/ome-zarr-api"   # drop [dask] if you don't need lazy arrays
+uv add git+https://github.com/adamrtalbot/ome-zarr-api
 ```
 
 ```python
@@ -175,7 +175,7 @@ for where, block in image.iter_blocks(c=0):
 image.download("c0.npy", c=0)
 c0 = np.load("c0.npy", mmap_mode="r")
 
-# 3. Work lazily with dask (needs the [dask] extra). Nothing downloads until compute();
+# 3. Work lazily with dask. Nothing downloads until compute();
 #    each dask chunk is one HTTP request, fetched in parallel threads.
 import dask.array as da
 
@@ -184,11 +184,30 @@ mip = lazy[0].max(axis=0)                 # max-intensity projection, still lazy
 projection = oz.create(name="cells-mip", axes="yx", shape=[1024, 1024])
 da.store(mip.rechunk(projection.levels[0].chunks), projection.levels[0], lock=False)
 
+```
+
+`da.store` writes each block back through the API, so a dask pipeline can read from one image and write to another without either one ever sitting whole in memory. The same works for any pyramid level: `image.levels[2].to_dask()`.
+
+#### Physical coordinates with xarray
+
+`to_xarray()` wraps the lazy dask array in a labelled `xarray.DataArray`. Dimensions are the axis names, and coordinates come from the OME `scale` and `translation`, so you select in micrometres instead of pixel indices:
+
+```python
+cells = image.to_xarray()                 # dims ('c', 'z', 'y', 'x'), nothing downloaded
+cells.z.values[:3]                        # [0.0, 0.5, 1.0] micrometres
+cells.z.attrs["units"]                    # 'micrometer'
+
+plane = cells.sel(c=0, z=5.0, method="nearest")      # nearest slice to z = 5 µm
+roi = plane.sel(y=slice(20.0, 40.0), x=slice(20.0, 40.0))
+roi.mean().compute()                                 # fetches only the chunks it needs
+
+coarse = image.levels[2].to_xarray()      # same physical extent, 4x the spacing in y and x
+
 image.delete()
 projection.delete()
 ```
 
-`da.store` writes each block back through the API, so a dask pipeline can read from one image and write to another without either one ever sitting whole in memory. The same works for any pyramid level: `image.levels[2].to_dask()`.
+Channels keep integer coordinates. Every xarray operation (`groupby`, `coarsen`, `plot`, `to_netcdf`) runs on top, lazily where xarray supports it.
 
 Compared with direct access, the client needs no zarr, no OME-NGFF reader, no S3 SDK and no storage credentials. Paths, chunk keys and pyramid upkeep stay on the server.
 
@@ -209,7 +228,7 @@ uv run python -c "import json; from ome_zarr_api.server import app; print(json.d
 - When a 32 MiB piece is thinner than a chunk (e.g. one z-plane of 128³ chunks), the server reads each chunk once per piece. Large reads across thick chunks repeat work.
 - "Asynchronous" here means async I/O: every storage call is awaited, and many requests share one process. There is no job queue.
 - No auth, no rate limits, no maximum region size.
-- `to_dask()` arrays hold an HTTP client and don't pickle, so they run on dask's threaded scheduler, not on a distributed cluster.
+- `to_dask()` and `to_xarray()` arrays hold an HTTP client and don't pickle, so they run on dask's threaded scheduler, not on a distributed cluster.
 
 ## Prior art
 

@@ -540,7 +540,16 @@
               "type": "number"
             },
             "type": "array",
-            "title": "Scale"
+            "title": "Scale",
+            "description": "Physical pixel spacing per axis."
+          },
+          "translation": {
+            "items": {
+              "type": "number"
+            },
+            "type": "array",
+            "title": "Translation",
+            "description": "Physical position of pixel 0 per axis."
           }
         },
         "type": "object",
@@ -549,7 +558,8 @@
           "shape",
           "chunks",
           "dtype",
-          "scale"
+          "scale",
+          "translation"
         ],
         "title": "Level"
       },

@@ -15,7 +15,9 @@
             "description": "Successful Response",
             "content": {
               "application/json": {
-                "schema": {}
+                "schema": {
+                  "$ref": "#/components/schemas/ServerInfo"
+                }
               }
             }
           }
@@ -50,7 +52,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ImageCreate"
+                "$ref": "#/components/schemas/ImageSpec"
               }
             }
           },
@@ -332,6 +334,41 @@
   },
   "components": {
     "schemas": {
+      "Axis": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Type"
+          },
+          "unit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Unit"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "title": "Axis"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -357,8 +394,7 @@
           },
           "axes": {
             "items": {
-              "additionalProperties": true,
-              "type": "object"
+              "$ref": "#/components/schemas/Axis"
             },
             "type": "array",
             "title": "Axes"
@@ -380,7 +416,7 @@
         ],
         "title": "Image"
       },
-      "ImageCreate": {
+      "ImageSpec": {
         "properties": {
           "name": {
             "type": "string",
@@ -471,7 +507,8 @@
           "name",
           "shape"
         ],
-        "title": "ImageCreate"
+        "title": "ImageSpec",
+        "description": "What to create. Validated client-side before any request, and again by the server."
       },
       "Level": {
         "properties": {
@@ -495,7 +532,8 @@
           },
           "dtype": {
             "type": "string",
-            "title": "Dtype"
+            "title": "Dtype",
+            "description": "NumPy dtype string, e.g. '<u2'."
           },
           "scale": {
             "items": {
@@ -539,6 +577,24 @@
           "shape"
         ],
         "title": "Resize"
+      },
+      "ServerInfo": {
+        "properties": {
+          "store": {
+            "type": "string",
+            "title": "Store"
+          },
+          "read_only": {
+            "type": "boolean",
+            "title": "Read Only"
+          }
+        },
+        "type": "object",
+        "required": [
+          "store",
+          "read_only"
+        ],
+        "title": "ServerInfo"
       },
       "ValidationError": {
         "properties": {

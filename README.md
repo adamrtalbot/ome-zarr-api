@@ -1,6 +1,6 @@
 # ome-zarr-api
 
-A small HTTP API for OME-Zarr images. Create images, inspect them, change their shape, and read or write regions with plain `GET`, `POST`, `PUT`, `PATCH` and `DELETE` requests. The same server runs on top of a local folder, S3 (or anything S3-compatible) or memory, chosen with one environment variable.
+A small HTTP API for OME-Zarr images, plus a Python client. Create images, inspect them, change their shape, and read or write regions with plain `GET`, `POST`, `PUT`, `PATCH` and `DELETE` requests. The same server runs on top of a local folder, S3 (or anything S3-compatible) or memory, chosen with one environment variable.
 
 > Experimental scratch project. No authentication.
 
@@ -29,7 +29,7 @@ The server writes standard OME-Zarr (NGFF 0.5, Zarr v3) metadata, so direct read
 
 ```bash
 uv sync
-OZ_STORE=./data uv run uvicorn server:app --port 8000
+OZ_STORE=./data uv run uvicorn ome_zarr_api.server:app --port 8000
 ```
 
 Open http://localhost:8000/docs for Swagger UI, or read [`openapi.json`](openapi.json).
@@ -46,17 +46,17 @@ Each image is a top-level group under `OZ_STORE`.
 
 ```bash
 # Local folder
-OZ_STORE=./data uv run uvicorn server:app
+OZ_STORE=./data uv run uvicorn ome_zarr_api.server:app
 
 # S3-compatible endpoint with keys
 OZ_STORE=s3://images \
 OZ_STORAGE_OPTIONS='{"key":"...","secret":"...","client_kwargs":{"endpoint_url":"http://localhost:9000"}}' \
-uv run uvicorn server:app
+uv run uvicorn ome_zarr_api.server:app
 
 # Public OME-Zarr on AWS (Janelia COSEM, NGFF 0.4 / Zarr v2), read-only
 OZ_STORE=s3://janelia-cosem-datasets/jrc_hela-2/jrc_hela-2.zarr/recon-1/em \
 OZ_STORAGE_OPTIONS='{"anon":true}' OZ_READ_ONLY=1 \
-uv run uvicorn server:app
+uv run uvicorn ome_zarr_api.server:app
 ```
 
 ## API
@@ -111,52 +111,72 @@ curl -X PATCH localhost:8000/images/cells -H 'content-type: application/json' \
   -d '{"shape": [3, 64, 1024, 1024]}'
 ```
 
-### Python
+### Python SDK
 
-Only `httpx` and `numpy`; no zarr or storage SDK on the client.
+The package ships a client, `ome_zarr_api.Client`. It uses the same pydantic models as the server, so you work with objects instead of URLs, query strings, headers and bytes. Images and pyramid levels index like numpy arrays and return numpy arrays.
+
+```bash
+uv add git+https://github.com/adamrtalbot/ome-zarr-api
+```
 
 ```python
-import httpx
 import numpy as np
+from ome_zarr_api import Client, ImageSpec
 
-api = httpx.Client(base_url="http://localhost:8000", timeout=None)
+oz = Client("http://localhost:8000")
 
+# Create: the spec is validated locally before anything is sent
+image = oz.create(ImageSpec(name="cells", axes="czyx", shape=[2, 64, 1024, 1024],
+                            dtype="uint16", scale=[1, 0.5, 0.1, 0.1], levels=3))
+image.sizes                  # {'c': 2, 'z': 64, 'y': 1024, 'x': 1024}
+image.levels[1].scale        # [1.0, 0.5, 0.2, 0.2]
 
-def read(name, region="", level=0):
-    r = api.get(f"/images/{name}/levels/{level}/data", params={"region": region})
-    r.raise_for_status()
-    shape = [int(n) for n in r.headers["X-Shape"].split(",")]
-    return np.frombuffer(r.content, dtype=r.headers["X-Dtype"]).reshape(shape)
+# Write and read with numpy indexing. Integer axes drop out, as in numpy.
+plane = (np.random.rand(1024, 1024) * 65535).astype("uint16")
+image[0, 10] = plane
+assert np.array_equal(image[0, 10], plane)
+tile = image[0, 10, :256, -256:]          # shape (256, 256)
 
+# Or select by axis name; omitted axes come back whole
+stack = image.read(c=0, z=slice(8, 12))   # shape (4, 1024, 1024)
+image.write(0, c=1)                       # fill channel 1 with zeros
 
-def write(name, region, data, level=0):
-    r = api.put(f"/images/{name}/levels/{level}/data", params={"region": region},
-                content=np.ascontiguousarray(data).tobytes())
-    r.raise_for_status()
+# Lower levels follow level-0 writes
+thumb = image.levels[2][0, 10]            # shape (256, 256)
+assert np.array_equal(thumb, plane[::4, ::4])
 
+# Change structure: add a channel to every level
+image = image.resize(c=3)
 
-plane = (np.random.rand(1, 1, 512, 512) * 65535).astype("uint16")
-write("cells", "1,32,0:512,0:512", plane)
-assert np.array_equal(read("cells", "1,32,0:512,0:512"), plane)
-
-# The pyramid followed the write: level 1 is level 0 subsampled by 2 in y and x
-thumb = read("cells", "1,32,0:256,0:256", level=1)
-assert np.array_equal(thumb, plane[..., ::2, ::2])
+oz.list()                                 # ['cells']
+image.delete()
 ```
 
-Streaming a large region to disk without holding it in memory:
+Errors come back as `ApiError` with the HTTP `status` and the server's `detail`:
 
 ```python
-with api.stream("GET", "/images/cells/levels/0/data", params={"region": "0"}) as r, open("c0.raw", "wb") as f:
-    for block in r.iter_bytes():
-        f.write(block)
+from ome_zarr_api import ApiError
+
+try:
+    oz.get("missing")
+except ApiError as e:
+    print(e.status, e.detail)   # 404 image 'missing' not found or not OME-Zarr
 ```
+
+Each read returns one numpy array, so read large images a block at a time:
+
+```python
+for z in range(image.sizes["z"]):
+    process(image[0, z])
+```
+
+Compared with direct access, the client needs no zarr, no OME-NGFF reader, no S3 SDK and no storage credentials. Paths, chunk keys and pyramid upkeep stay on the server.
 
 ## Development
 
 ```bash
 uv run pytest                      # memory://, a local folder, and the fsspec store path s3:// uses
-uv run python -c "import json, server; print(json.dumps(server.app.openapi(), indent=2))" > openapi.json
+uv run python -c "import json; from ome_zarr_api.server import app; print(json.dumps(app.openapi(), indent=2))" > openapi.json
 ```
 
 ## Design notes and limits

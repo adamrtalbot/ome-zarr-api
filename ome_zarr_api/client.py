@@ -1,0 +1,224 @@
+"""Python client for the OME-Zarr HTTP API.
+
+    from ome_zarr_api import Client, ImageSpec
+
+    client = Client("http://localhost:8000")
+    image = client.create(ImageSpec(name="cells", axes="czyx", shape=[2, 64, 1024, 1024]))
+    image[0, 10, :256, :256] = tile            # numpy in
+    plane = image.read(c=0, z=10)              # numpy out, by axis name
+    thumb = image.levels[2][0, 10]             # any pyramid level
+"""
+
+from __future__ import annotations
+
+import builtins
+from typing import Any
+
+import httpx
+import numpy as np
+from pydantic import PrivateAttr
+
+from . import models
+from .models import ImageSpec, ServerInfo
+
+__all__ = ["Client", "Image", "Level", "ImageSpec", "ServerInfo", "ApiError"]
+
+
+class ApiError(Exception):
+    """A request the server refused. `status` is the HTTP status, `detail` the server's reason."""
+
+    def __init__(self, status: int, detail: Any):
+        super().__init__(f"{status}: {detail}")
+        self.status = status
+        self.detail = detail
+
+
+def _check(r: httpx.Response) -> httpx.Response:
+    if r.is_error:
+        try:
+            detail = r.json().get("detail", r.text)
+        except ValueError:
+            detail = r.text
+        raise ApiError(r.status_code, detail)
+    return r
+
+
+def _region(key: Any, shape: list[int]) -> tuple[list[slice], list[int]]:
+    """Turn a numpy-style key into bounded slices plus the axes indexed by integer (to drop later)."""
+    if not isinstance(key, tuple):
+        key = (key,)
+    if any(k is Ellipsis for k in key):
+        i = key.index(Ellipsis)
+        key = key[:i] + (slice(None),) * (len(shape) - len(key) + 1) + key[i + 1 :]
+    if len(key) > len(shape):
+        raise IndexError(f"{len(key)} indices for {len(shape)} axes")
+    key = key + (slice(None),) * (len(shape) - len(key))
+    slices, dropped = [], []
+    for axis, (k, n) in enumerate(zip(key, shape)):
+        if isinstance(k, slice):
+            start, stop, step = k.indices(n)
+            if step != 1:
+                raise IndexError("steps are not supported; read the range and slice locally")
+            slices.append(slice(start, max(start, stop)))
+        elif isinstance(k, (int, np.integer)):
+            i = int(k) + n if k < 0 else int(k)
+            if not 0 <= i < n:
+                raise IndexError(f"index {k} out of range for axis {axis} of size {n}")
+            slices.append(slice(i, i + 1))
+            dropped.append(axis)
+        else:
+            raise TypeError(f"unsupported index {k!r}; use ints, slices or ...")
+    return slices, dropped
+
+
+class Level(models.Level):
+    """One pyramid level. Index it like a numpy array; reads return numpy arrays."""
+
+    _image: Image = PrivateAttr()
+    _index: int = PrivateAttr()
+
+    @property
+    def index(self) -> int:
+        return self._index
+
+    @property
+    def ndim(self) -> int:
+        return len(self.shape)
+
+    @property
+    def numpy_dtype(self) -> np.dtype:
+        return np.dtype(self.dtype)
+
+    def _url(self) -> str:
+        return f"/images/{self._image.name}/levels/{self.index}/data"
+
+    def _key(self, sel: dict[str, Any]) -> tuple:
+        names = self._image.dims
+        unknown = set(sel) - set(names)
+        if unknown:
+            raise KeyError(f"unknown axes {sorted(unknown)}; image axes are {names!r}")
+        return tuple(sel.get(a, slice(None)) for a in names)
+
+    def __getitem__(self, key) -> np.ndarray:
+        slices, dropped = _region(key, self.shape)
+        query = ",".join(f"{s.start}:{s.stop}" for s in slices)
+        r = _check(self._image._client._http.get(self._url(), params={"region": query}))
+        data = np.frombuffer(r.content, dtype=self.numpy_dtype).reshape([s.stop - s.start for s in slices])
+        return data.squeeze(axis=tuple(dropped)) if dropped else data
+
+    def __setitem__(self, key, value) -> None:
+        slices, _ = _region(key, self.shape)
+        shape = [s.stop - s.start for s in slices]
+        # Accept data shaped like the numpy result (int axes dropped) or a scalar to fill with.
+        data = np.asarray(value, dtype=self.numpy_dtype)
+        if data.size == 1:
+            data = np.broadcast_to(data.reshape(()), shape)
+        elif data.size != np.prod(shape):
+            raise ValueError(f"data has shape {data.shape}, region needs {tuple(shape)}")
+        query = ",".join(f"{s.start}:{s.stop}" for s in slices)
+        body = np.ascontiguousarray(data.reshape(shape)).tobytes()
+        _check(self._image._client._http.put(self._url(), params={"region": query}, content=body))
+
+    def read(self, **sel) -> np.ndarray:
+        """Read by axis name, e.g. `level.read(c=0, z=slice(10, 20))`. Omitted axes are read whole."""
+        return self[self._key(sel)]
+
+    def write(self, data, **sel) -> None:
+        """Write by axis name, e.g. `level.write(plane, c=0, z=10)`."""
+        self[self._key(sel)] = data
+
+
+class Image(models.Image):
+    """An OME-Zarr image on the server. Indexing reads/writes level 0; `levels[k]` reaches the pyramid."""
+
+    levels: list[Level]
+    _client: Client = PrivateAttr()
+
+    def _bind(self, client: Client) -> Image:
+        self._client = client
+        for i, level in enumerate(self.levels):
+            level._image, level._index = self, i
+        return self
+
+    @property
+    def dims(self) -> str:
+        """Axis names in order, e.g. 'czyx'."""
+        return "".join(a.name for a in self.axes)
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return tuple(self.levels[0].shape)
+
+    @property
+    def dtype(self) -> np.dtype:
+        return self.levels[0].numpy_dtype
+
+    @property
+    def sizes(self) -> dict[str, int]:
+        """Axis name to length at level 0, e.g. {'c': 2, 'z': 64, ...}."""
+        return dict(zip(self.dims, self.shape))
+
+    def __getitem__(self, key) -> np.ndarray:
+        return self.levels[0][key]
+
+    def __setitem__(self, key, value) -> None:
+        self.levels[0][key] = value
+
+    def read(self, **sel) -> np.ndarray:
+        return self.levels[0].read(**sel)
+
+    def write(self, data, **sel) -> None:
+        self.levels[0].write(data, **sel)
+
+    def resize(self, shape: list[int] | None = None, **sizes: int) -> Image:
+        """Resize every level. Give a full shape, or change named axes: `image.resize(c=3)`."""
+        new = dict(self.sizes) if shape is None else dict(zip(self.dims, shape))
+        new.update(sizes)
+        body = models.Resize(shape=[new[a] for a in self.dims])
+        return self._client._image(self._client._http.patch(f"/images/{self.name}", json=body.model_dump()))
+
+    def refresh(self) -> Image:
+        return self._client.get(self.name)
+
+    def delete(self) -> None:
+        self._client.delete(self.name)
+
+
+class Client:
+    """Connection to one OME-Zarr API server.
+
+    `http` lets you pass a configured `httpx.Client` (headers, proxies, or a test client)."""
+
+    def __init__(self, url: str = "http://localhost:8000", *, http: httpx.Client | None = None):
+        self._http = http or httpx.Client(base_url=url, timeout=None)
+
+    def __enter__(self) -> Client:
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._http.close()
+
+    def _image(self, r: httpx.Response) -> Image:
+        return Image.model_validate_json(_check(r).content)._bind(self)
+
+    def info(self) -> ServerInfo:
+        return ServerInfo.model_validate_json(_check(self._http.get("/")).content)
+
+    def list(self) -> builtins.list[str]:
+        return _check(self._http.get("/images")).json()
+
+    def get(self, name: str) -> Image:
+        return self._image(self._http.get(f"/images/{name}"))
+
+    __getitem__ = get
+
+    def __contains__(self, name: str) -> bool:
+        return name in self.list()
+
+    def create(self, spec: ImageSpec | None = None, **fields) -> Image:
+        """Create an image from an `ImageSpec` or its fields: `client.create(name="a", shape=[512, 512], axes="yx")`."""
+        spec = spec or ImageSpec(**fields)
+        return self._image(self._http.post("/images", json=spec.model_dump()))
+
+    def delete(self, name: str) -> None:
+        _check(self._http.delete(f"/images/{name}"))

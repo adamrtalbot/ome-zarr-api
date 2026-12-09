@@ -4,7 +4,6 @@ import asyncio
 import json
 import math
 import os
-import re
 from collections import defaultdict
 from typing import Literal
 
@@ -12,16 +11,15 @@ import numpy as np
 import zarr.api.asynchronous as za
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, model_validator
 from zarr.storage import FsspecStore, LocalStore, MemoryStore
+
+from .models import NAME_RE, Axis, Image, ImageSpec, Level, Resize, ServerInfo
 
 STORE_URL = os.environ.get("OZ_STORE", "./data")
 STORAGE_OPTIONS = json.loads(os.environ.get("OZ_STORAGE_OPTIONS", "{}"))
 READ_ONLY = os.environ.get("OZ_READ_ONLY", "").lower() in ("1", "true", "yes")
 
-AXIS_ORDER = "tczyx"
 AXIS_TYPES = {"t": "time", "c": "channel", "z": "space", "y": "space", "x": "space"}
-NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
 META_KEYS = {"zarr.json", ".zgroup", ".zattrs", ".zarray", ".zmetadata"}
 SLAB_BYTES = 32 * 2**20  # target memory per streamed read/write step
 BINARY = {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}
@@ -45,56 +43,6 @@ app.state.store = make_store(STORE_URL, STORAGE_OPTIONS)
 # ponytail: per-image lock in one process; partial-chunk writes are read-modify-write.
 # Running several workers needs an external lock or chunk-aligned writes.
 _locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-
-
-# ---------- models ----------
-
-
-class ImageCreate(BaseModel):
-    name: str = Field(examples=["cells"])
-    shape: list[int] = Field(examples=[[2, 64, 1024, 1024]])
-    axes: str = Field("czyx", description="Subset of 'tczyx', in that order.", examples=["czyx"])
-    dtype: str = Field("uint16", examples=["uint16"])
-    chunks: list[int] | None = Field(None, description="Defaults to 1 on t/c/z and 256 on y/x.")
-    scale: list[float] | None = Field(None, description="Physical pixel size per axis at level 0.")
-    unit: str = Field("micrometer", description="Unit for spatial axes.")
-    levels: int = Field(1, ge=1, le=10, description="Pyramid levels; each halves y and x.")
-
-    @model_validator(mode="after")
-    def check(self):
-        if not NAME_RE.match(self.name):
-            raise ValueError("name must match " + NAME_RE.pattern)
-        if not (2 <= len(self.axes) <= 5) or "".join(a for a in AXIS_ORDER if a in self.axes) != self.axes:
-            raise ValueError("axes must be 2-5 distinct letters from 'tczyx' in that order")
-        if not self.axes.endswith("yx"):
-            raise ValueError("axes must end with 'yx'")
-        for field in ("shape", "chunks", "scale"):
-            value = getattr(self, field)
-            if value is not None and len(value) != len(self.axes):
-                raise ValueError(f"{field} needs one entry per axis ({len(self.axes)})")
-        if any(n < 1 for n in self.shape):
-            raise ValueError("shape entries must be >= 1")
-        np.dtype(self.dtype)
-        return self
-
-
-class Resize(BaseModel):
-    shape: list[int] = Field(description="New level-0 shape. Lower levels follow.", examples=[[3, 64, 1024, 1024]])
-
-
-class Level(BaseModel):
-    path: str
-    shape: list[int]
-    chunks: list[int]
-    dtype: str
-    scale: list[float]
-
-
-class Image(BaseModel):
-    name: str
-    ome_version: str
-    axes: list[dict]
-    levels: list[Level]
 
 
 # ---------- helpers ----------
@@ -150,7 +98,7 @@ async def describe(name: str) -> Image:
                 scale=scale,
             )
         )
-    axes = [a if isinstance(a, dict) else {"name": a} for a in ms["axes"]]
+    axes = [Axis.model_validate(a) if isinstance(a, dict) else Axis(name=a) for a in ms["axes"]]
     return Image(name=name, ome_version=version, axes=axes, levels=levels)
 
 
@@ -250,8 +198,8 @@ async def write_pyramid(levels: list, axes: str, sel: tuple[slice, ...], data: n
 
 
 @app.get("/", summary="Server info")
-async def info():
-    return {"store": STORE_URL, "read_only": READ_ONLY, "docs": "/docs", "openapi": "/openapi.json"}
+async def info() -> ServerInfo:
+    return ServerInfo(store=STORE_URL, read_only=READ_ONLY)
 
 
 @app.get("/images", summary="List image names in the store")
@@ -260,7 +208,7 @@ async def list_images() -> list[str]:
 
 
 @app.post("/images", status_code=201, summary="Create an empty OME-Zarr (NGFF 0.5) image")
-async def create_image(body: ImageCreate) -> Image:
+async def create_image(body: ImageSpec) -> Image:
     check_writable()
     store = app.state.store
     if await store.exists(f"{body.name}/zarr.json") or await store.exists(f"{body.name}/.zattrs"):

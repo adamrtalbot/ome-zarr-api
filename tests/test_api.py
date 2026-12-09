@@ -4,7 +4,7 @@ import zarr
 from fastapi.testclient import TestClient
 from zarr.storage import FsspecStore
 
-import server
+from ome_zarr_api import server
 
 
 @pytest.fixture(params=["memory", "local", "fsspec"])
@@ -88,3 +88,38 @@ def test_foreign_pyramid_is_left_alone(client):
     assert r.status_code == 204
     assert not get_region(client, "/images/em/levels/1/data", "").any()
     assert client.patch("/images/em", json={"shape": [9, 16, 16]}).status_code == 409
+
+
+def test_client_sdk(client):
+    from ome_zarr_api import ApiError, Client, ImageSpec
+
+    oz = Client(http=client)
+    assert oz.info().read_only is False
+    image = oz.create(ImageSpec(name="cells", axes="czyx", shape=[2, 4, 64, 80], chunks=[1, 1, 32, 32], levels=2))
+    assert image.dims == "czyx" and image.sizes == {"c": 2, "z": 4, "y": 64, "x": 80}
+    assert image.dtype == np.dtype("uint16") and "cells" in oz
+
+    plane = np.arange(64 * 80, dtype="uint16").reshape(64, 80)
+    image[1, 2] = plane                                   # int axes dropped, like numpy
+    assert np.array_equal(image[1, 2], plane)
+    assert np.array_equal(image.read(c=1, z=2), plane)    # same thing by axis name
+    assert image[1, 2, 10:20, -5:].shape == (10, 5)
+    assert np.array_equal(image.levels[1][1, 2], plane[::2, ::2])
+
+    image.write(7, c=0, z=slice(0, 2))                    # scalar fill
+    assert (image[0, :2] == 7).all() and image[0, 2:].sum() == 0
+
+    image = image.resize(c=3)
+    assert image.shape == (3, 4, 64, 80) and image.levels[1].shape == [3, 4, 32, 40]
+
+    with pytest.raises(ValueError):                       # pydantic catches it before any request
+        ImageSpec(name="bad", axes="xy", shape=[1, 1])
+    with pytest.raises(ApiError) as e:
+        oz.create(name="cells", shape=[8, 8], axes="yx")
+    assert e.value.status == 409
+    with pytest.raises(KeyError):
+        image.read(q=0)
+
+    image.delete()
+    with pytest.raises(ApiError):
+        oz.get("cells")

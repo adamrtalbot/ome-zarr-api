@@ -330,6 +330,47 @@
           }
         }
       }
+    },
+    "/zarr/{key}": {
+      "get": {
+        "summary": "Raw store key (optional Zarr-compatible view, OZ_ZARR_VIEW=1)",
+        "description": "Returns a store key as stored: metadata JSON or compressed chunk bytes, so `zarr.open_group('http://host/zarr/<image>', mode='r')` works. Off by default; 404 when disabled.",
+        "operationId": "zarr_key_zarr__key__get",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {

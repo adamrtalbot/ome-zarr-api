@@ -184,3 +184,53 @@ def test_client_streaming_and_lazy(live_http, tmp_path):
     target = oz.create(name="mip", axes="yx", shape=[70, 90], chunks=[32, 32])
     da.store(mip.rechunk((32, 32)), target.levels[0], lock=False)  # concurrent PUTs
     assert np.array_equal(target[...], full[0].max(axis=0))
+
+
+
+def test_zarr_view_keys(client, monkeypatch):
+    client.post("/images", json={"name": "img", "shape": [64, 64], "axes": "yx"})
+    monkeypatch.setattr(server, "ZARR_VIEW", False)
+    assert client.get("/zarr/img/zarr.json").status_code == 404
+    monkeypatch.setattr(server, "ZARR_VIEW", True)
+
+    meta = client.get("/zarr/img/zarr.json")
+    assert meta.headers["content-type"] == "application/json" and meta.json()["zarr_format"] == 3
+    assert client.get("/zarr/img/0/c/0/0").status_code == 404  # never written: zarr uses the fill value
+    for missing in ("img/nope", "img", "img/0"):  # directories are not keys
+        assert client.get(f"/zarr/{missing}").status_code == 404, missing
+    # percent-encoded so the HTTP client doesn't normalise the path before sending
+    for bad in ("img/%2E%2E/img/zarr.json", "img/%2E/zarr.json", "img//zarr.json"):
+        assert client.get(f"/zarr/{bad}").status_code == 400, bad
+
+    for header, expected in (("bytes=0-9", meta.content[:10]), ("bytes=10-", meta.content[10:]),
+                             ("bytes=-16", meta.content[-16:])):
+        r = client.get("/zarr/img/zarr.json", headers={"range": header})
+        assert (r.status_code, r.content) == (206, expected), header
+
+
+def test_zarr_view_over_http(live_http, monkeypatch):
+    from ome_zarr_api import Client
+
+    monkeypatch.setattr(server, "ZARR_VIEW", True)
+    client = live_http
+    base = f"{str(client.base_url).rstrip('/')}/zarr"
+    image = Client(http=client).create(name="grad", axes="yx", shape=[512, 512], chunks=[256, 256], levels=2)
+    full = (np.add.outer(np.arange(512), np.arange(512)) // 4).astype("uint16")  # smooth, compresses well
+    image[...] = full
+
+    group = zarr.open_group(f"{base}/grad", mode="r")
+    assert np.array_equal(group["0"][:], full)
+    assert np.array_equal(group["1"][:], full[::2, ::2])
+
+    # sharded arrays read inner chunks with Range requests
+    sharded = zarr.open_group(server.app.state.store, path="sh", mode="w")
+    sharded.create_array("0", shape=(128, 128), chunks=(32, 32), shards=(128, 128), dtype="uint16")[:] = full[:128, :128]
+    assert np.array_equal(zarr.open_group(f"{base}/sh", mode="r")["0"][40:50, 70:90], full[40:50, 70:90])
+
+    # bandwidth for the whole of level 0: compressed chunk keys vs the slice API's raw bytes
+    chunks = [client.get(f"/zarr/grad/0/c/{i}/{j}") for i in range(2) for j in range(2)]
+    assert all(r.status_code == 200 for r in chunks)
+    chunk_bytes = sum(len(r.content) for r in chunks)
+    raw_bytes = len(client.get("/images/grad/levels/0/data").content)
+    print(f"\nzarr view {chunk_bytes} B vs slice API {raw_bytes} B ({raw_bytes / chunk_bytes:.0f}x)")
+    assert chunk_bytes < raw_bytes / 10

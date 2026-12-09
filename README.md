@@ -41,6 +41,7 @@ Open http://localhost:8000/docs for Swagger UI, or read [`openapi.json`](openapi
 | `OZ_STORE` | Root of the store. A path, `file://`, `memory://`, or any fsspec URL with an async driver installed (`s3://` ships by default). | `s3://my-bucket/images` |
 | `OZ_STORAGE_OPTIONS` | JSON passed to the fsspec filesystem. | `{"anon": true}` |
 | `OZ_READ_ONLY` | `1` rejects every write with `403`. | `1` |
+| `OZ_ZARR_VIEW` | `1` serves raw store keys at `/zarr/…`. Off by default. See [Optional: Zarr-compatible view](#optional-zarr-compatible-view). | `1` |
 
 Each image is a top-level group under `OZ_STORE`.
 
@@ -191,6 +192,27 @@ projection.delete()
 `da.store` writes each block back through the API, so a dask pipeline can read from one image and write to another without either one ever sitting whole in memory. The same works for any pyramid level: `image.levels[2].to_dask()`.
 
 Compared with direct access, the client needs no zarr, no OME-NGFF reader, no S3 SDK and no storage credentials. Paths, chunk keys and pyramid upkeep stay on the server.
+
+## Optional: Zarr-compatible view
+
+This mode is off by default and sits outside the core idea of hiding zarr from clients. The slice API decompresses on the server and sends raw pixels. With `OZ_ZARR_VIEW=1` the server also serves its store's keys, metadata JSON and compressed chunks, read-only at `GET /zarr/{key}`. Any zarr client can then read an image over HTTP and fetch compressed chunks, with no S3 driver or storage credentials:
+
+```python
+import zarr
+
+image = zarr.open_group("http://localhost:8000/zarr/cells", mode="r")
+tile = image["0"][0, 10, :256, :256]
+```
+
+On the test image (512x512 uint16 smooth gradient, four 256x256 chunks, zarr's default zstd), level 0 is 3,727 bytes of chunks against 524,288 bytes from the slice API, about 140x less. The same shape with Gaussian noise (sigma 20) gave 274,291 bytes, about 1.9x less, and uniform random pixels gave 524,336 bytes, no saving. The saving depends on how well your data compresses.
+
+Tradeoffs:
+
+- Clients need zarr-python plus fsspec and aiohttp for HTTP reads, so the client-side dependencies come back.
+- Read-only. Writes still go through the slice API.
+- No validation or pyramid upkeep; clients get the stored bytes.
+- Anyone who can reach the server can read every key under `OZ_STORE`, not only OME-Zarr images.
+- The route answers single byte ranges, which sharded arrays use. Multi-range requests get the whole key.
 
 ## Development
 

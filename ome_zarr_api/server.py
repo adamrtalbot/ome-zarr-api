@@ -4,6 +4,7 @@ import asyncio
 import json
 import math
 import os
+import re
 from collections import defaultdict
 from typing import Literal
 
@@ -11,6 +12,8 @@ import numpy as np
 import zarr.api.asynchronous as za
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
+from zarr.abc.store import OffsetByteRequest, RangeByteRequest, SuffixByteRequest
+from zarr.core.buffer import default_buffer_prototype
 from zarr.storage import FsspecStore, LocalStore, MemoryStore
 
 from .models import NAME_RE, Axis, Image, ImageSpec, Level, Resize, ServerInfo
@@ -18,6 +21,7 @@ from .models import NAME_RE, Axis, Image, ImageSpec, Level, Resize, ServerInfo
 STORE_URL = os.environ.get("OZ_STORE", "./data")
 STORAGE_OPTIONS = json.loads(os.environ.get("OZ_STORAGE_OPTIONS", "{}"))
 READ_ONLY = os.environ.get("OZ_READ_ONLY", "").lower() in ("1", "true", "yes")
+ZARR_VIEW = os.environ.get("OZ_ZARR_VIEW", "").lower() in ("1", "true", "yes")
 
 AXIS_TYPES = {"t": "time", "c": "channel", "z": "space", "y": "space", "x": "space"}
 META_KEYS = {"zarr.json", ".zgroup", ".zattrs", ".zarray", ".zmetadata"}
@@ -334,3 +338,39 @@ async def write_region(name: str, level: int, request: Request, region: str | No
     if buf or any([c async for c in stream if c]):
         raise HTTPException(400, f"body longer than the region's {expected} bytes")
     return Response(status_code=204, headers=region_headers(sel, dtype))
+
+
+@app.get(
+    "/zarr/{key:path}",
+    summary="Raw store key (optional Zarr-compatible view, OZ_ZARR_VIEW=1)",
+    description="Returns a store key as stored: metadata JSON or compressed chunk bytes, so "
+    "`zarr.open_group('http://host/zarr/<image>', mode='r')` works. Off by default; 404 when disabled.",
+    responses={200: {"content": BINARY}},
+    response_class=Response,
+)
+async def zarr_key(key: str, request: Request):
+    if not ZARR_VIEW:
+        raise HTTPException(404, "Zarr-compatible view is disabled (set OZ_ZARR_VIEW=1)")
+    if any(part in ("", ".", "..") for part in key.split("/")):
+        raise HTTPException(400, "invalid key")
+    # Single byte ranges only (sharded arrays read their index and inner chunks this way);
+    # anything else gets the whole key, which HTTP allows.
+    m = re.fullmatch(r"bytes=(\d*)-(\d*)", request.headers.get("range", ""))
+    first, last = m.groups() if m else ("", "")
+    byte_range = (
+        RangeByteRequest(int(first), int(last) + 1) if first and last
+        else OffsetByteRequest(int(first)) if first
+        else SuffixByteRequest(int(last)) if last
+        else None
+    )
+    store = app.state.store
+    buf = await store.get(key, prototype=default_buffer_prototype(), byte_range=byte_range)
+    if buf is None:
+        raise HTTPException(404, f"key '{key}' not found")
+    data = buf.to_bytes()
+    media = "application/json" if key.rsplit("/", 1)[-1] in META_KEYS else "application/octet-stream"
+    if byte_range is None:
+        return Response(data, media_type=media)
+    start = int(first) if first else await store.getsize(key) - len(data)
+    headers = {"Content-Range": f"bytes {start}-{start + len(data) - 1}/*"}
+    return Response(data, status_code=206, media_type=media, headers=headers)

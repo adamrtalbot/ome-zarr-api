@@ -23,7 +23,7 @@ This API moves those concerns to the server:
 | Resize | each level by hand | one `PATCH` resizes all levels |
 | Storage backend | baked into every client | server config (`OZ_STORE`) |
 
-The data still lands in standard OME-Zarr (NGFF 0.5, Zarr v3), so tools that read it directly (napari, ome-zarr-py, Neuroglancer, etc.) keep working alongside the API.
+The server writes standard OME-Zarr (NGFF 0.5, Zarr v3) metadata, so direct readers can open the same images alongside the API. I have only checked this with zarr-python, not with napari, ome-zarr-py or Neuroglancer.
 
 ## Quick start
 
@@ -81,7 +81,7 @@ X-Dtype: <u2
 X-Region: 0:1,10:11,0:256,0:256
 ```
 
-Reads stream one chunk-row at a time along the first axis, and writes consume the request body the same way, so memory stays bounded by chunk size, not region size.
+Reads stream the region in pieces of about 32 MiB, cut at chunk boundaries, and writes consume the request body in the same pieces. A 128 MiB read never holds more than one piece in memory.
 
 ## Examples
 
@@ -155,7 +155,7 @@ with api.stream("GET", "/images/cells/levels/0/data", params={"region": "0"}) as
 ## Development
 
 ```bash
-uv run pytest                      # round-trip tests against memory:// and a local folder
+uv run pytest                      # memory://, a local folder, and the fsspec store path s3:// uses
 uv run python -c "import json, server; print(json.dumps(server.app.openapi(), indent=2))" > openapi.json
 ```
 
@@ -164,15 +164,17 @@ uv run python -c "import json, server; print(json.dumps(server.app.openapi(), in
 - Python with FastAPI and zarr-python 3. zarr 3's API is async end to end, so a slow S3 read does not block other requests, and FastAPI generates the OpenAPI spec and Swagger UI from the code.
 - Creates NGFF 0.5 (Zarr v3) images. Reads NGFF 0.4 and 0.5.
 - Pyramid levels halve `y` and `x`. Level-0 writes update lower levels with nearest-neighbour subsampling. Writes to lower levels touch only that level.
+- Images whose levels don't follow that layout (many public datasets also halve `z`) still read and write, but level-0 writes leave lower levels untouched and `PATCH` returns `409`.
 - Writes take a per-image lock, because writes that cover part of a chunk read, modify and rewrite it. The lock only works within one process; several workers would need an external lock or chunk-aligned writes.
-- Slabs follow the first axis's chunk size. An image whose first axis is chunked coarsely (e.g. `yx` with 4096-row chunks) uses more memory per slab.
+- When a 32 MiB piece is thinner than a chunk (e.g. one z-plane of 128³ chunks), the server reads each chunk once per piece. Large reads across thick chunks repeat work.
+- "Asynchronous" here means async I/O: every storage call is awaited, and many requests share one process. There is no job queue.
 - No auth, no rate limits, no maximum region size.
 
 ## Prior art
 
-Other projects serve Zarr over HTTP. As far as I found, none combine slice-level reads and writes with awareness of OME-NGFF structure:
+Other projects serve Zarr over HTTP. In a short search I found none that combine slice-level reads and writes with OME-NGFF structure, though I may have missed one:
 
 - [zarr-http-server](https://zarr.readthedocs.io/projects/zarr-http-server/en/latest/) (zarr-python, experimental) and [simple-zarr-server](https://pypi.org/project/simple-zarr-server/0.0.1) expose a store's keys over HTTP. Clients still speak zarr and fetch chunks.
-- [Tiled](https://pypi.org/project/tiled/0.1.0a62) (Bluesky) is the closest. It serves arrays with `slice=` reads in many formats, and its client can write blocks and patch slices ([tiled#693](https://www.github.com/bluesky/tiled/issues/693), [tiled#802](https://github.com/bluesky/tiled/pull/802)). It is a general array and table server and does not handle OME-NGFF pyramids or metadata.
-- [omero-ms-zarr](https://www.github.com/ome/omero-ms-zarr) serves OMERO images as OME-Zarr over HTTP, read-only.
-- [webKnossos](https://medium.com/webknossos/zarr-streaming-from-webknossos-1ed1c3c9e9a1) and [BossDB](https://n5.labs.bossdb.org/) expose their datasets as read-only OME-Zarr views.
+- [Tiled](https://pypi.org/project/tiled/0.1.0a62) (Bluesky) is the closest. It serves arrays with `slice=` reads in many formats, and its client can write blocks and patch slices ([tiled#693](https://www.github.com/bluesky/tiled/issues/693), [tiled#802](https://github.com/bluesky/tiled/pull/802)). It is a general array and table server; I found no evidence that it handles OME-NGFF pyramids or metadata.
+- [omero-ms-zarr](https://www.github.com/ome/omero-ms-zarr) converts OMERO images to OME-Zarr on the fly and serves them over HTTP.
+- [webKnossos](https://medium.com/webknossos/zarr-streaming-from-webknossos-1ed1c3c9e9a1) and [BossDB](https://n5.labs.bossdb.org/) expose their datasets as OME-Zarr for streaming viewers.

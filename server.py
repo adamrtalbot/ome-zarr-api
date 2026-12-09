@@ -23,6 +23,7 @@ AXIS_ORDER = "tczyx"
 AXIS_TYPES = {"t": "time", "c": "channel", "z": "space", "y": "space", "x": "space"}
 NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
 META_KEYS = {"zarr.json", ".zgroup", ".zattrs", ".zarray", ".zmetadata"}
+SLAB_BYTES = 32 * 2**20  # target memory per streamed read/write step
 BINARY = {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}
 
 
@@ -184,13 +185,29 @@ def parse_region(region: str | None, shape: tuple[int, ...]) -> tuple[slice, ...
     return tuple(out)
 
 
-def slabs(sel: tuple[slice, ...], chunk0: int):
-    """Split a selection along axis 0 at chunk boundaries so each read/write touches whole chunk rows."""
-    s0 = sel[0]
-    start = s0.start
-    while start < s0.stop:
-        stop = min((start // chunk0 + 1) * chunk0, s0.stop)
-        yield (slice(start, stop), *sel[1:])
+def nbytes(sel: tuple[slice, ...], itemsize: int) -> int:
+    return math.prod(s.stop - s.start for s in sel) * itemsize
+
+
+def slabs(sel: tuple[slice, ...], chunks: tuple[int, ...], itemsize: int, axis: int = 0):
+    """Yield sub-selections whose bytes, concatenated, are the region in C order.
+    Splits along `axis` at chunk boundaries; a piece over SLAB_BYTES is cut to single indices
+    on that axis and split again on the next axis. Recursing only through length-1 pieces keeps C order."""
+    s = sel[axis]
+    start = s.start
+    while start < s.stop:
+        stop = min((start // chunks[axis] + 1) * chunks[axis], s.stop)
+        piece = (*sel[:axis], slice(start, stop), *sel[axis + 1 :])
+        if nbytes(piece, itemsize) <= SLAB_BYTES or axis == len(sel) - 1:
+            yield piece
+        else:
+            # ponytail: chunks spanning several indices on this axis get re-read once per index.
+            for i in range(start, stop):
+                one = (*sel[:axis], slice(i, i + 1), *sel[axis + 1 :])
+                if nbytes(one, itemsize) <= SLAB_BYTES:
+                    yield one
+                else:
+                    yield from slabs(one, chunks, itemsize, axis + 1)
         start = stop
 
 
@@ -202,10 +219,19 @@ def region_headers(sel: tuple[slice, ...], dtype: np.dtype) -> dict:
     }
 
 
-async def write_pyramid(group, ms: dict, axes: str, sel: tuple[slice, ...], data: np.ndarray) -> None:
+def axes_of(ms: dict) -> str:
+    return "".join(a["name"] if isinstance(a, dict) else a for a in ms["axes"])
+
+
+def is_yx_pyramid(shapes: list[tuple[int, ...]], axes: str) -> bool:
+    """True if each level k is level 0 with y and x divided by 2**k (the layout this API creates)."""
+    return all(list(shape) == level_shape(list(shapes[0]), axes, k) for k, shape in enumerate(shapes))
+
+
+async def write_pyramid(levels: list, axes: str, sel: tuple[slice, ...], data: np.ndarray) -> None:
     """Keep lower levels in step with a level-0 write using nearest-neighbour subsampling:
     level-k pixel j along y/x is level-0 pixel j * 2**k."""
-    for k, ds in enumerate(ms["datasets"][1:], start=1):
+    for k, arr in enumerate(levels[1:], start=1):
         f = 2**k
         sub_sel, idx = [], []
         for s, a in zip(sel, axes):
@@ -217,7 +243,6 @@ async def write_pyramid(group, ms: dict, axes: str, sel: tuple[slice, ...], data
                 sub_sel.append(s)
                 idx.append(slice(None))
         if all(s.stop > s.start for s in sub_sel):
-            arr = await group.getitem(ds["path"])
             await arr.setitem(tuple(sub_sel), data[tuple(idx)])
 
 
@@ -275,12 +300,14 @@ async def get_image(name: str) -> Image:
 async def resize_image(name: str, body: Resize) -> Image:
     check_writable()
     group, _, ms = await open_image(name, "r+")
-    axes = "".join(a["name"] if isinstance(a, dict) else a for a in ms["axes"])
+    axes = axes_of(ms)
     if len(body.shape) != len(axes) or any(n < 1 for n in body.shape):
         raise HTTPException(400, f"shape needs {len(axes)} positive entries")
+    levels = await asyncio.gather(*(group.getitem(ds["path"]) for ds in ms["datasets"]))
+    if not is_yx_pyramid([a.shape for a in levels], axes):
+        raise HTTPException(409, "pyramid does not halve only y and x per level; resize is not supported")
     async with _locks[name]:
-        for k, ds in enumerate(ms["datasets"]):
-            arr = await group.getitem(ds["path"])
+        for k, arr in enumerate(levels):
             await arr.resize(level_shape(body.shape, axes, k))
     return await describe(name)
 
@@ -307,12 +334,11 @@ async def read_region(name: str, level: int, region: str | None = None):
     dtype = np.dtype(arr.dtype)
 
     async def body():
-        for slab in slabs(sel, arr.chunks[0]):
+        for slab in slabs(sel, arr.chunks, dtype.itemsize):
             data = await arr.getitem(slab)
             yield np.ascontiguousarray(data).tobytes()
 
-    nbytes = math.prod(s.stop - s.start for s in sel) * dtype.itemsize
-    headers = region_headers(sel, dtype) | {"Content-Length": str(nbytes)}
+    headers = region_headers(sel, dtype) | {"Content-Length": str(nbytes(sel, dtype.itemsize))}
     return StreamingResponse(body(), media_type="application/octet-stream", headers=headers)
 
 
@@ -329,16 +355,22 @@ async def write_region(name: str, level: int, request: Request, region: str | No
     group, ms, arr = await open_level(name, level, "r+")
     sel = parse_region(region, arr.shape)
     dtype = np.dtype(arr.dtype)
-    axes = "".join(a["name"] if isinstance(a, dict) else a for a in ms["axes"])
-    expected = math.prod(s.stop - s.start for s in sel) * dtype.itemsize
+    expected = nbytes(sel, dtype.itemsize)
     declared = request.headers.get("content-length")
     if declared is not None and int(declared) != expected:
         raise HTTPException(400, f"body is {declared} bytes, region needs {expected}")
 
+    # Level-0 writes update lower levels, but only for pyramids laid out the way this API creates them.
+    pyramid = []
+    if level == 0 and len(ms["datasets"]) > 1:
+        levels = await asyncio.gather(*(group.getitem(ds["path"]) for ds in ms["datasets"]))
+        if is_yx_pyramid([a.shape for a in levels], axes_of(ms)):
+            pyramid = levels
+
     stream = request.stream()
     buf = bytearray()
     async with _locks[name]:
-        for slab in slabs(sel, arr.chunks[0]):
+        for slab in slabs(sel, arr.chunks, dtype.itemsize):
             shape = [s.stop - s.start for s in slab]
             need = math.prod(shape) * dtype.itemsize
             while len(buf) < need:
@@ -349,8 +381,8 @@ async def write_region(name: str, level: int, request: Request, region: str | No
             data = np.frombuffer(bytes(buf[:need]), dtype=dtype).reshape(shape)
             del buf[:need]
             await arr.setitem(slab, data)
-            if level == 0:
-                await write_pyramid(group, ms, axes, slab, data)
+            if pyramid:
+                await write_pyramid(pyramid, axes_of(ms), slab, data)
     if buf or any([c async for c in stream if c]):
         raise HTTPException(400, f"body longer than the region's {expected} bytes")
     return Response(status_code=204, headers=region_headers(sel, dtype))

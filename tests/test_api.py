@@ -2,14 +2,19 @@ import numpy as np
 import pytest
 import zarr
 from fastapi.testclient import TestClient
+from zarr.storage import FsspecStore
 
 import server
 
 
-@pytest.fixture(params=["memory", "local"])
+@pytest.fixture(params=["memory", "local", "fsspec"])
 def client(request, tmp_path):
-    url = "memory://" if request.param == "memory" else str(tmp_path / "store")
-    server.app.state.store = server.make_store(url, {})
+    """memory and local use zarr's own stores; fsspec runs the FsspecStore path that s3:// uses."""
+    url = {"memory": "memory://", "local": str(tmp_path / "store"), "fsspec": f"file://{tmp_path}/store"}[request.param]
+    if request.param == "fsspec":
+        server.app.state.store = FsspecStore.from_url(url, storage_options={"auto_mkdir": True})
+    else:
+        server.app.state.store = server.make_store(url, {})
     return TestClient(server.app)
 
 
@@ -57,3 +62,29 @@ def test_output_is_ngff_05(client):
     ome = group.attrs["ome"]
     assert ome["version"] == "0.5"
     assert [d["path"] for d in ome["multiscales"][0]["datasets"]] == ["0", "1"]
+
+
+def test_slabs_are_bounded_and_c_ordered(monkeypatch):
+    monkeypatch.setattr(server, "SLAB_BYTES", 4096)
+    full = np.arange(3 * 8 * 100 * 90, dtype="uint16").reshape(3, 8, 100, 90)
+    sel = server.parse_region("1,2:7,5:95,3:80", full.shape)
+    pieces = list(server.slabs(sel, (1, 4, 32, 32), 2))
+    assert all(server.nbytes(p, 2) <= 4096 for p in pieces)
+    joined = np.concatenate([full[p].ravel() for p in pieces])
+    assert np.array_equal(joined, full[sel].ravel())
+
+
+def test_foreign_pyramid_is_left_alone(client):
+    # A pyramid that also halves z (like many public datasets) must not get y/x-only updates.
+    store = server.app.state.store
+    attrs = {"ome": {"version": "0.5", "multiscales": [{"axes": [{"name": a} for a in "zyx"], "datasets": [
+        {"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [1, 1, 1]}]},
+        {"path": "1", "coordinateTransformations": [{"type": "scale", "scale": [2, 2, 2]}]}]}]}}
+    group = zarr.open_group(store, path="em", mode="w", attributes=attrs)
+    group.create_array("0", shape=(8, 16, 16), dtype="uint8", fill_value=0)
+    group.create_array("1", shape=(4, 8, 8), dtype="uint8", fill_value=0)
+
+    r = client.put("/images/em/levels/0/data", params={"region": "0"}, content=b"\x07" * 256)
+    assert r.status_code == 204
+    assert not get_region(client, "/images/em/levels/1/data", "").any()
+    assert client.patch("/images/em", json={"shape": [9, 16, 16]}).status_code == 409

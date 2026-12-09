@@ -116,7 +116,7 @@ curl -X PATCH localhost:8000/images/cells -H 'content-type: application/json' \
 The package ships a client, `ome_zarr_api.Client`. It uses the same pydantic models as the server, so you work with objects instead of URLs, query strings, headers and bytes. Images and pyramid levels index like numpy arrays and return numpy arrays.
 
 ```bash
-uv add git+https://github.com/adamrtalbot/ome-zarr-api
+uv add "ome-zarr-api[dask] @ git+https://github.com/adamrtalbot/ome-zarr-api"   # drop [dask] if you don't need lazy arrays
 ```
 
 ```python
@@ -147,9 +147,7 @@ assert np.array_equal(thumb, plane[::4, ::4])
 
 # Change structure: add a channel to every level
 image = image.resize(c=3)
-
 oz.list()                                 # ['cells']
-image.delete()
 ```
 
 Errors come back as `ApiError` with the HTTP `status` and the server's `detail`:
@@ -163,12 +161,34 @@ except ApiError as e:
     print(e.status, e.detail)   # 404 image 'missing' not found or not OME-Zarr
 ```
 
-Each read returns one numpy array, so read large images a block at a time:
+#### Large data: blocks, streaming and lazy arrays
+
+Indexing returns one numpy array, which suits tiles and planes. For regions bigger than memory, pick one of three:
 
 ```python
-for z in range(image.sizes["z"]):
-    process(image[0, z])
+# 1. Iterate in chunk-sized blocks. One request per block, memory stays at one block.
+#    `where` is the block's position in level coordinates; `block` keeps every axis.
+for where, block in image.iter_blocks(c=0):
+    process(where, block)
+
+# 2. Stream a region straight to a .npy file, then memory-map it.
+image.download("c0.npy", c=0)
+c0 = np.load("c0.npy", mmap_mode="r")
+
+# 3. Work lazily with dask (needs the [dask] extra). Nothing downloads until compute();
+#    each dask chunk is one HTTP request, fetched in parallel threads.
+import dask.array as da
+
+lazy = image.to_dask()                    # shape (3, 64, 1024, 1024), chunks follow zarr
+mip = lazy[0].max(axis=0)                 # max-intensity projection, still lazy
+projection = oz.create(name="cells-mip", axes="yx", shape=[1024, 1024])
+da.store(mip.rechunk(projection.levels[0].chunks), projection.levels[0], lock=False)
+
+image.delete()
+projection.delete()
 ```
+
+`da.store` writes each block back through the API, so a dask pipeline can read from one image and write to another without either one ever sitting whole in memory. The same works for any pyramid level: `image.levels[2].to_dask()`.
 
 Compared with direct access, the client needs no zarr, no OME-NGFF reader, no S3 SDK and no storage credentials. Paths, chunk keys and pyramid upkeep stay on the server.
 
@@ -189,6 +209,7 @@ uv run python -c "import json; from ome_zarr_api.server import app; print(json.d
 - When a 32 MiB piece is thinner than a chunk (e.g. one z-plane of 128³ chunks), the server reads each chunk once per piece. Large reads across thick chunks repeat work.
 - "Asynchronous" here means async I/O: every storage call is awaited, and many requests share one process. There is no job queue.
 - No auth, no rate limits, no maximum region size.
+- `to_dask()` arrays hold an HTTP client and don't pickle, so they run on dask's threaded scheduler, not on a distributed cluster.
 
 ## Prior art
 

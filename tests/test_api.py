@@ -123,3 +123,64 @@ def test_client_sdk(client):
     image.delete()
     with pytest.raises(ApiError):
         oz.get("cells")
+
+
+@pytest.fixture
+def live_http():
+    """A real uvicorn server on a thread: one event loop, real concurrent requests (dask uses threads)."""
+    import socket
+    import threading
+    import time
+
+    import httpx
+    import uvicorn
+
+    server.app.state.store = server.make_store("memory://", {})
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    srv = uvicorn.Server(uvicorn.Config(server.app, port=port, log_level="warning"))
+    thread = threading.Thread(target=srv.run, daemon=True)
+    thread.start()
+    while not srv.started:
+        time.sleep(0.01)
+    with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=30) as http:
+        yield http
+    srv.should_exit = True
+    thread.join()
+
+
+def test_client_streaming_and_lazy(live_http, tmp_path):
+    import dask.array as da
+
+    from ome_zarr_api import Client
+
+    client = live_http
+    oz = Client(http=client)
+    image = oz.create(name="big", axes="czyx", shape=[2, 6, 70, 90], chunks=[1, 2, 32, 32])
+    full = np.random.default_rng(0).integers(0, 1000, size=image.shape, dtype="uint16")
+    image[...] = full
+
+    # iter_blocks: chunk-aligned pieces that tile the region exactly
+    out = np.zeros_like(full[1, :, 5:])
+    for where, block in image.iter_blocks(c=1, y=slice(5, None)):
+        assert all(s.stop - s.start <= n for s, n in zip(where, image.levels[0].chunks))
+        local = (slice(0, 1), *(slice(s.start - o, s.stop - o) for s, o in zip(where[1:], (0, 5, 0))))
+        out[None][local] = block
+    assert np.array_equal(out, full[1, :, 5:])
+
+    # download: streamed .npy that numpy can memory-map
+    assert image.download(tmp_path / "c0.npy", c=0) == (1, 6, 70, 90)
+    assert np.array_equal(np.load(tmp_path / "c0.npy", mmap_mode="r")[0], full[0])
+
+    # to_dask: no requests until compute; results can be stored back through the API
+    requests = []
+    client.event_hooks = {"request": [requests.append], "response": []}
+    mip = image.to_dask(c=0).max(axis=0)
+    assert requests == [] and mip.shape == (70, 90)
+    assert np.array_equal(mip.compute(), full[0].max(axis=0))
+    assert len(requests) > 1
+
+    target = oz.create(name="mip", axes="yx", shape=[70, 90], chunks=[32, 32])
+    da.store(mip.rechunk((32, 32)), target.levels[0], lock=False)  # concurrent PUTs
+    assert np.array_equal(target[...], full[0].max(axis=0))

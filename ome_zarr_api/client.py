@@ -7,11 +7,20 @@
     image[0, 10, :256, :256] = tile            # numpy in
     plane = image.read(c=0, z=10)              # numpy out, by axis name
     thumb = image.levels[2][0, 10]             # any pyramid level
+
+Large data:
+
+    for where, block in image.iter_blocks(c=0): ...   # one chunk-sized block at a time
+    image.download("c0.npy", c=0)                     # stream to disk, then np.load(..., mmap_mode="r")
+    lazy = image.to_dask()                            # lazy dask array; needs the `dask` extra
 """
 
 from __future__ import annotations
 
 import builtins
+import itertools
+import os
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 import httpx
@@ -123,9 +132,73 @@ class Level(models.Level):
         """Read by axis name, e.g. `level.read(c=0, z=slice(10, 20))`. Omitted axes are read whole."""
         return self[self._key(sel)]
 
+    def _slices(self, region, sel: dict) -> list[slice]:
+        if region is not None and sel:
+            raise TypeError("give either a numpy-style region or axis names, not both")
+        return _region(self._key(sel) if region is None else region, self.shape)[0]
+
+    def iter_blocks(
+        self, region: Any = None, *, block: Sequence[int] | None = None, **sel
+    ) -> Iterator[tuple[tuple[slice, ...], np.ndarray]]:
+        """Yield `(where, data)` for each block of a region, one request per block.
+
+        Blocks follow the chunk grid (or `block`, a shape in pixels), so memory stays at one block.
+        `where` is the block's position in level coordinates; `data` keeps every axis."""
+        slices = self._slices(region, sel)
+        block = block or self.chunks
+        edges = [
+            [slice(lo, min(hi, s.stop)) for lo, hi in
+             ((max(s.start, b), b + n) for b in range(s.start // n * n, s.stop, n))]
+            for s, n in zip(slices, block)
+        ]
+        for where in itertools.product(*edges):
+            yield where, self[where]
+
+    def download(self, path: str | os.PathLike, region: Any = None, **sel) -> tuple[int, ...]:
+        """Stream a region to a `.npy` file without holding it in memory. Returns its shape.
+
+        Open it lazily with `np.load(path, mmap_mode="r")`."""
+        slices = self._slices(region, sel)
+        shape = tuple(s.stop - s.start for s in slices)
+        query = ",".join(f"{s.start}:{s.stop}" for s in slices)
+        header = {"descr": np.lib.format.dtype_to_descr(self.numpy_dtype), "fortran_order": False, "shape": shape}
+        with open(path, "wb") as f, self._image._client._http.stream("GET", self._url(), params={"region": query}) as r:
+            if r.is_error:
+                r.read()
+                _check(r)
+            np.lib.format.write_array_header_2_0(f, header)
+            for part in r.iter_bytes():
+                f.write(part)
+        return shape
+
+    def to_dask(self, region: Any = None, *, chunks: Sequence[int] | None = None, **sel):
+        """A lazy dask array over this level. Nothing is fetched until you compute.
+
+        Each dask chunk is one request; chunks default to the zarr chunks. Write results back with
+        `dask.array.store(result, other_level)`. Uses dask's threaded scheduler; the array does not
+        pickle, so it won't ship to a distributed cluster."""
+        import dask.array as da
+
+        # meta stops dask probing the source with an empty read
+        meta = np.empty((0,) * self.ndim, dtype=self.numpy_dtype)
+        arr = da.from_array(_DaskSource(self), chunks=tuple(chunks or self.chunks), name=False, asarray=False, meta=meta)
+        if region is None and not sel:
+            return arr
+        return arr[region if region is not None else self._key(sel)]
+
     def write(self, data, **sel) -> None:
         """Write by axis name, e.g. `level.write(plane, c=0, z=10)`."""
         self[self._key(sel)] = data
+
+
+class _DaskSource:
+    """The array protocol dask.from_array needs, backed by HTTP region reads."""
+
+    def __init__(self, level: Level):
+        self.level, self.shape, self.dtype, self.ndim = level, tuple(level.shape), level.numpy_dtype, level.ndim
+
+    def __getitem__(self, key) -> np.ndarray:
+        return self.level[key]
 
 
 class Image(models.Image):
@@ -169,6 +242,15 @@ class Image(models.Image):
 
     def write(self, data, **sel) -> None:
         self.levels[0].write(data, **sel)
+
+    def iter_blocks(self, region: Any = None, *, block: Sequence[int] | None = None, **sel):
+        return self.levels[0].iter_blocks(region, block=block, **sel)
+
+    def download(self, path: str | os.PathLike, region: Any = None, **sel) -> tuple[int, ...]:
+        return self.levels[0].download(path, region, **sel)
+
+    def to_dask(self, region: Any = None, *, chunks: Sequence[int] | None = None, **sel):
+        return self.levels[0].to_dask(region, chunks=chunks, **sel)
 
     def resize(self, shape: list[int] | None = None, **sizes: int) -> Image:
         """Resize every level. Give a full shape, or change named axes: `image.resize(c=3)`."""

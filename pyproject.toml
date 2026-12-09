@@ -14,8 +14,14 @@ dependencies = [
     "zarr>=3",
 ]
 
+[project.optional-dependencies]
+dask = [
+    "dask[array]>=2026.11.0",
+]
+
 [dependency-groups]
 dev = [
+    "dask[array]>=2026.11.0",
     "pytest>=9.2.0",
 ]
 

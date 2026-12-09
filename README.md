@@ -1,0 +1,178 @@
+# ome-zarr-api
+
+A small HTTP API for OME-Zarr images. Create images, inspect them, change their shape, and read or write regions with plain `GET`, `POST`, `PUT`, `PATCH` and `DELETE` requests. The same server runs on top of a local folder, S3 (or anything S3-compatible) or memory, chosen with one environment variable.
+
+> Experimental scratch project. No authentication.
+
+## Why
+
+OME-Zarr is fast because clients read and write chunks directly from POSIX or object storage. That speed comes with costs:
+
+- **Every client must know the layout.** To read a 2D tile, a client needs zarr, an OME-NGFF reader, the right store driver and credentials, and it has to map chunk keys to pixel coordinates.
+- **Structure lives with the client.** Nothing stops a writer from writing level 0 and leaving the lower pyramid levels stale, picking the wrong dtype, or writing past the edge of the array.
+- **Changing structure is manual.** Adding a time point or a channel means resizing every pyramid level consistently by hand.
+
+This API moves those concerns to the server:
+
+| Concern | Direct chunk access | This API |
+|---|---|---|
+| Unit of access | chunk keys | pixel regions (`region=0,10,0:512,0:512`) |
+| Client needs | zarr + NGFF reader + store SDK + credentials | any HTTP client |
+| Validation | none | shape, dtype, bounds and body size checked per request |
+| Pyramid | writer must update each level | level-0 writes update lower levels |
+| Resize | each level by hand | one `PATCH` resizes all levels |
+| Storage backend | baked into every client | server config (`OZ_STORE`) |
+
+The data still lands in standard OME-Zarr (NGFF 0.5, Zarr v3), so tools that read it directly (napari, ome-zarr-py, Neuroglancer, etc.) keep working alongside the API.
+
+## Quick start
+
+```bash
+uv sync
+OZ_STORE=./data uv run uvicorn server:app --port 8000
+```
+
+Open http://localhost:8000/docs for Swagger UI, or read [`openapi.json`](openapi.json).
+
+## Configuration
+
+| Variable | Meaning | Example |
+|---|---|---|
+| `OZ_STORE` | Root of the store. A path, `file://`, `memory://`, or any fsspec URL with an async driver installed (`s3://` ships by default). | `s3://my-bucket/images` |
+| `OZ_STORAGE_OPTIONS` | JSON passed to the fsspec filesystem. | `{"anon": true}` |
+| `OZ_READ_ONLY` | `1` rejects every write with `403`. | `1` |
+
+Each image is a top-level group under `OZ_STORE`.
+
+```bash
+# Local folder
+OZ_STORE=./data uv run uvicorn server:app
+
+# S3-compatible endpoint with keys
+OZ_STORE=s3://images \
+OZ_STORAGE_OPTIONS='{"key":"...","secret":"...","client_kwargs":{"endpoint_url":"http://localhost:9000"}}' \
+uv run uvicorn server:app
+
+# Public OME-Zarr on AWS (Janelia COSEM, NGFF 0.4 / Zarr v2), read-only
+OZ_STORE=s3://janelia-cosem-datasets/jrc_hela-2/jrc_hela-2.zarr/recon-1/em \
+OZ_STORAGE_OPTIONS='{"anon":true}' OZ_READ_ONLY=1 \
+uv run uvicorn server:app
+```
+
+## API
+
+| Method | Path | Does |
+|---|---|---|
+| `GET` | `/images` | List images |
+| `POST` | `/images` | Create an empty image with an optional pyramid |
+| `GET` | `/images/{name}` | Axes, levels, shapes, chunks, dtype, scale |
+| `PATCH` | `/images/{name}` | Resize all levels, e.g. append a channel or time point |
+| `DELETE` | `/images/{name}` | Delete an image |
+| `GET` | `/images/{name}/levels/{level}/data?region=…` | Stream a region as raw bytes |
+| `PUT` | `/images/{name}/levels/{level}/data?region=…` | Write a region from raw bytes |
+
+`region` has one entry per axis, comma-separated: `i` (one index, axis kept), `a:b` (half-open range) or `:` (whole axis). Omitted trailing axes mean the whole axis, so an empty region is the whole level.
+
+Region bodies are raw C-order bytes, not JSON. Responses carry the layout in headers:
+
+```
+X-Shape: 1,1,256,256
+X-Dtype: <u2
+X-Region: 0:1,10:11,0:256,0:256
+```
+
+Reads stream one chunk-row at a time along the first axis, and writes consume the request body the same way, so memory stays bounded by chunk size, not region size.
+
+## Examples
+
+### curl
+
+```bash
+# Create a 2-channel, 64-slice, 1024x1024 uint16 image with a 3-level pyramid
+curl -X POST localhost:8000/images -H 'content-type: application/json' -d '{
+  "name": "cells", "axes": "czyx", "shape": [2, 64, 1024, 1024],
+  "dtype": "uint16", "scale": [1, 0.5, 0.1, 0.1], "levels": 3
+}'
+
+# Inspect it
+curl localhost:8000/images/cells
+
+# Write a 256x256 tile into channel 0, slice 10
+head -c $((256*256*2)) /dev/urandom > tile.bin
+curl -X PUT 'localhost:8000/images/cells/levels/0/data?region=0,10,0:256,0:256' \
+  -H 'content-type: application/octet-stream' --data-binary @tile.bin
+
+# Read it back
+curl -o out.bin 'localhost:8000/images/cells/levels/0/data?region=0,10,0:256,0:256'
+cmp tile.bin out.bin && echo identical
+
+# Add a third channel
+curl -X PATCH localhost:8000/images/cells -H 'content-type: application/json' \
+  -d '{"shape": [3, 64, 1024, 1024]}'
+```
+
+### Python
+
+Only `httpx` and `numpy`; no zarr or storage SDK on the client.
+
+```python
+import httpx
+import numpy as np
+
+api = httpx.Client(base_url="http://localhost:8000", timeout=None)
+
+
+def read(name, region="", level=0):
+    r = api.get(f"/images/{name}/levels/{level}/data", params={"region": region})
+    r.raise_for_status()
+    shape = [int(n) for n in r.headers["X-Shape"].split(",")]
+    return np.frombuffer(r.content, dtype=r.headers["X-Dtype"]).reshape(shape)
+
+
+def write(name, region, data, level=0):
+    r = api.put(f"/images/{name}/levels/{level}/data", params={"region": region},
+                content=np.ascontiguousarray(data).tobytes())
+    r.raise_for_status()
+
+
+plane = (np.random.rand(1, 1, 512, 512) * 65535).astype("uint16")
+write("cells", "1,32,0:512,0:512", plane)
+assert np.array_equal(read("cells", "1,32,0:512,0:512"), plane)
+
+# The pyramid followed the write: level 1 is level 0 subsampled by 2 in y and x
+thumb = read("cells", "1,32,0:256,0:256", level=1)
+assert np.array_equal(thumb, plane[..., ::2, ::2])
+```
+
+Streaming a large region to disk without holding it in memory:
+
+```python
+with api.stream("GET", "/images/cells/levels/0/data", params={"region": "0"}) as r, open("c0.raw", "wb") as f:
+    for block in r.iter_bytes():
+        f.write(block)
+```
+
+## Development
+
+```bash
+uv run pytest                      # round-trip tests against memory:// and a local folder
+uv run python -c "import json, server; print(json.dumps(server.app.openapi(), indent=2))" > openapi.json
+```
+
+## Design notes and limits
+
+- Python with FastAPI and zarr-python 3. zarr 3's API is async end to end, so a slow S3 read does not block other requests, and FastAPI generates the OpenAPI spec and Swagger UI from the code.
+- Creates NGFF 0.5 (Zarr v3) images. Reads NGFF 0.4 and 0.5.
+- Pyramid levels halve `y` and `x`. Level-0 writes update lower levels with nearest-neighbour subsampling. Writes to lower levels touch only that level.
+- Writes take a per-image lock, because writes that cover part of a chunk read, modify and rewrite it. The lock only works within one process; several workers would need an external lock or chunk-aligned writes.
+- Slabs follow the first axis's chunk size. An image whose first axis is chunked coarsely (e.g. `yx` with 4096-row chunks) uses more memory per slab.
+- No auth, no rate limits, no maximum region size.
+
+## Prior art
+
+Other projects serve Zarr over HTTP. As far as I found, none combine slice-level reads and writes with awareness of OME-NGFF structure:
+
+- [zarr-http-server](https://zarr.readthedocs.io/projects/zarr-http-server/en/latest/) (zarr-python, experimental) and [simple-zarr-server](https://pypi.org/project/simple-zarr-server/0.0.1) expose a store's keys over HTTP. Clients still speak zarr and fetch chunks.
+- [Tiled](https://pypi.org/project/tiled/0.1.0a62) (Bluesky) is the closest. It serves arrays with `slice=` reads in many formats, and its client can write blocks and patch slices ([tiled#693](https://www.github.com/bluesky/tiled/issues/693), [tiled#802](https://github.com/bluesky/tiled/pull/802)). It is a general array and table server and does not handle OME-NGFF pyramids or metadata.
+- [omero-ms-zarr](https://www.github.com/ome/omero-ms-zarr) serves OMERO images as OME-Zarr over HTTP, read-only.
+- [webKnossos](https://medium.com/webknossos/zarr-streaming-from-webknossos-1ed1c3c9e9a1) and [BossDB](https://n5.labs.bossdb.org/) expose their datasets as read-only OME-Zarr views.

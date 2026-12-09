@@ -1,0 +1,356 @@
+"""A slice-level HTTP API over OME-Zarr images, backed by any zarr store (local, S3, memory)."""
+
+import asyncio
+import json
+import math
+import os
+import re
+from collections import defaultdict
+from typing import Literal
+
+import numpy as np
+import zarr.api.asynchronous as za
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field, model_validator
+from zarr.storage import FsspecStore, LocalStore, MemoryStore
+
+STORE_URL = os.environ.get("OZ_STORE", "./data")
+STORAGE_OPTIONS = json.loads(os.environ.get("OZ_STORAGE_OPTIONS", "{}"))
+READ_ONLY = os.environ.get("OZ_READ_ONLY", "").lower() in ("1", "true", "yes")
+
+AXIS_ORDER = "tczyx"
+AXIS_TYPES = {"t": "time", "c": "channel", "z": "space", "y": "space", "x": "space"}
+NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]*$")
+META_KEYS = {"zarr.json", ".zgroup", ".zattrs", ".zarray", ".zmetadata"}
+BINARY = {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}
+
+
+def make_store(url: str, options: dict):
+    if url == "memory://":
+        return MemoryStore()
+    if "://" in url and not url.startswith("file://"):
+        return FsspecStore.from_url(url, storage_options=options, read_only=READ_ONLY)
+    return LocalStore(url.removeprefix("file://"), read_only=READ_ONLY)
+
+
+app = FastAPI(
+    title="OME-Zarr HTTP API",
+    version="0.1.0",
+    description="Create, inspect, read and write regions of OME-Zarr images over plain HTTP. "
+    "Region data travels as raw C-order bytes; shape and dtype are in the `X-Shape` and `X-Dtype` headers.",
+)
+app.state.store = make_store(STORE_URL, STORAGE_OPTIONS)
+# ponytail: per-image lock in one process; partial-chunk writes are read-modify-write.
+# Running several workers needs an external lock or chunk-aligned writes.
+_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+
+# ---------- models ----------
+
+
+class ImageCreate(BaseModel):
+    name: str = Field(examples=["cells"])
+    shape: list[int] = Field(examples=[[2, 64, 1024, 1024]])
+    axes: str = Field("czyx", description="Subset of 'tczyx', in that order.", examples=["czyx"])
+    dtype: str = Field("uint16", examples=["uint16"])
+    chunks: list[int] | None = Field(None, description="Defaults to 1 on t/c/z and 256 on y/x.")
+    scale: list[float] | None = Field(None, description="Physical pixel size per axis at level 0.")
+    unit: str = Field("micrometer", description="Unit for spatial axes.")
+    levels: int = Field(1, ge=1, le=10, description="Pyramid levels; each halves y and x.")
+
+    @model_validator(mode="after")
+    def check(self):
+        if not NAME_RE.match(self.name):
+            raise ValueError("name must match " + NAME_RE.pattern)
+        if not (2 <= len(self.axes) <= 5) or "".join(a for a in AXIS_ORDER if a in self.axes) != self.axes:
+            raise ValueError("axes must be 2-5 distinct letters from 'tczyx' in that order")
+        if not self.axes.endswith("yx"):
+            raise ValueError("axes must end with 'yx'")
+        for field in ("shape", "chunks", "scale"):
+            value = getattr(self, field)
+            if value is not None and len(value) != len(self.axes):
+                raise ValueError(f"{field} needs one entry per axis ({len(self.axes)})")
+        if any(n < 1 for n in self.shape):
+            raise ValueError("shape entries must be >= 1")
+        np.dtype(self.dtype)
+        return self
+
+
+class Resize(BaseModel):
+    shape: list[int] = Field(description="New level-0 shape. Lower levels follow.", examples=[[3, 64, 1024, 1024]])
+
+
+class Level(BaseModel):
+    path: str
+    shape: list[int]
+    chunks: list[int]
+    dtype: str
+    scale: list[float]
+
+
+class Image(BaseModel):
+    name: str
+    ome_version: str
+    axes: list[dict]
+    levels: list[Level]
+
+
+# ---------- helpers ----------
+
+
+def check_name(name: str) -> None:
+    if not NAME_RE.match(name) or name in META_KEYS:
+        raise HTTPException(400, "invalid image name")
+
+
+def check_writable() -> None:
+    if READ_ONLY:
+        raise HTTPException(403, "server is read-only (OZ_READ_ONLY)")
+
+
+def level_shape(shape: list[int], axes: str, level: int) -> list[int]:
+    f = 2**level
+    return [math.ceil(n / f) if a in "yx" else n for n, a in zip(shape, axes)]
+
+
+def multiscales(attrs: dict) -> tuple[str, dict]:
+    """Return (version, first multiscale) for NGFF 0.5 (attrs['ome']) or 0.4 (top-level)."""
+    if "ome" in attrs:
+        return attrs["ome"].get("version", "?"), attrs["ome"]["multiscales"][0]
+    if "multiscales" in attrs:
+        ms = attrs["multiscales"][0]
+        return ms.get("version", "0.4"), ms
+    raise KeyError("no multiscales metadata")
+
+
+async def open_image(name: str, mode: Literal["r", "r+"] = "r"):
+    check_name(name)
+    try:
+        group = await za.open_group(app.state.store, path=name, mode=mode)
+        version, ms = multiscales(group.attrs)
+    except (FileNotFoundError, KeyError) as e:
+        raise HTTPException(404, f"image '{name}' not found or not OME-Zarr") from e
+    return group, version, ms
+
+
+async def describe(name: str) -> Image:
+    group, version, ms = await open_image(name)
+    arrays = await asyncio.gather(*(group.getitem(ds["path"]) for ds in ms["datasets"]))
+    levels = []
+    for ds, arr in zip(ms["datasets"], arrays):
+        scale = next((t["scale"] for t in ds.get("coordinateTransformations", []) if t["type"] == "scale"), [])
+        levels.append(
+            Level(
+                path=ds["path"],
+                shape=list(arr.shape),
+                chunks=list(arr.chunks),
+                dtype=np.dtype(arr.dtype).str,
+                scale=scale,
+            )
+        )
+    axes = [a if isinstance(a, dict) else {"name": a} for a in ms["axes"]]
+    return Image(name=name, ome_version=version, axes=axes, levels=levels)
+
+
+async def open_level(name: str, level: int, mode: Literal["r", "r+"] = "r"):
+    group, _, ms = await open_image(name, mode)
+    if not 0 <= level < len(ms["datasets"]):
+        raise HTTPException(404, f"level {level} not found")
+    return group, ms, await group.getitem(ms["datasets"][level]["path"])
+
+
+def parse_region(region: str | None, shape: tuple[int, ...]) -> tuple[slice, ...]:
+    """Parse '0,10:20,:' into bounds-checked slices. Missing trailing axes mean 'all'.
+    Integers select a length-1 range so the returned array keeps every axis."""
+    parts = region.split(",") if region else []
+    if len(parts) > len(shape):
+        raise HTTPException(400, f"region has {len(parts)} axes, image has {len(shape)}")
+    out = []
+    for i, n in enumerate(shape):
+        p = parts[i].strip() if i < len(parts) else ":"
+        try:
+            if ":" in p:
+                a, _, b = p.partition(":")
+                start, stop = int(a) if a else 0, int(b) if b else n
+            else:
+                start = int(p)
+                stop = start + 1
+        except ValueError:
+            raise HTTPException(400, f"bad region entry '{p}' (use i, a:b or :)") from None
+        if not 0 <= start < stop <= n:
+            raise HTTPException(400, f"axis {i}: [{start}, {stop}) outside [0, {n})")
+        out.append(slice(start, stop))
+    return tuple(out)
+
+
+def slabs(sel: tuple[slice, ...], chunk0: int):
+    """Split a selection along axis 0 at chunk boundaries so each read/write touches whole chunk rows."""
+    s0 = sel[0]
+    start = s0.start
+    while start < s0.stop:
+        stop = min((start // chunk0 + 1) * chunk0, s0.stop)
+        yield (slice(start, stop), *sel[1:])
+        start = stop
+
+
+def region_headers(sel: tuple[slice, ...], dtype: np.dtype) -> dict:
+    return {
+        "X-Shape": ",".join(str(s.stop - s.start) for s in sel),
+        "X-Dtype": dtype.str,
+        "X-Region": ",".join(f"{s.start}:{s.stop}" for s in sel),
+    }
+
+
+async def write_pyramid(group, ms: dict, axes: str, sel: tuple[slice, ...], data: np.ndarray) -> None:
+    """Keep lower levels in step with a level-0 write using nearest-neighbour subsampling:
+    level-k pixel j along y/x is level-0 pixel j * 2**k."""
+    for k, ds in enumerate(ms["datasets"][1:], start=1):
+        f = 2**k
+        sub_sel, idx = [], []
+        for s, a in zip(sel, axes):
+            if a in "yx":
+                lo, hi = -(-s.start // f), -(-s.stop // f)
+                sub_sel.append(slice(lo, hi))
+                idx.append(slice(lo * f - s.start, None, f))
+            else:
+                sub_sel.append(s)
+                idx.append(slice(None))
+        if all(s.stop > s.start for s in sub_sel):
+            arr = await group.getitem(ds["path"])
+            await arr.setitem(tuple(sub_sel), data[tuple(idx)])
+
+
+# ---------- routes ----------
+
+
+@app.get("/", summary="Server info")
+async def info():
+    return {"store": STORE_URL, "read_only": READ_ONLY, "docs": "/docs", "openapi": "/openapi.json"}
+
+
+@app.get("/images", summary="List image names in the store")
+async def list_images() -> list[str]:
+    return sorted([k async for k in app.state.store.list_dir("") if NAME_RE.match(k) and k not in META_KEYS])
+
+
+@app.post("/images", status_code=201, summary="Create an empty OME-Zarr (NGFF 0.5) image")
+async def create_image(body: ImageCreate) -> Image:
+    check_writable()
+    store = app.state.store
+    if await store.exists(f"{body.name}/zarr.json") or await store.exists(f"{body.name}/.zattrs"):
+        raise HTTPException(409, f"image '{body.name}' already exists")
+    chunks = body.chunks or [256 if a in "yx" else 1 for a in body.axes]
+    scale0 = body.scale or [1.0] * len(body.axes)
+    axes = [
+        {"name": a, "type": AXIS_TYPES[a], **({"unit": body.unit} if AXIS_TYPES[a] == "space" else {})}
+        for a in body.axes
+    ]
+    datasets = []
+    for k in range(body.levels):
+        scale = [s * 2**k if a in "yx" else s for s, a in zip(scale0, body.axes)]
+        datasets.append({"path": str(k), "coordinateTransformations": [{"type": "scale", "scale": scale}]})
+    attrs = {"ome": {"version": "0.5", "multiscales": [{"name": body.name, "axes": axes, "datasets": datasets}]}}
+
+    group = await za.open_group(store, path=body.name, mode="w", zarr_format=3, attributes=attrs)
+    for k in range(body.levels):
+        shape = level_shape(body.shape, body.axes, k)
+        await group.create_array(
+            str(k),
+            shape=shape,
+            chunks=[min(c, n) for c, n in zip(chunks, shape)],
+            dtype=body.dtype,
+            dimension_names=list(body.axes),
+            fill_value=0,
+        )
+    return await describe(body.name)
+
+
+@app.get("/images/{name}", summary="Image metadata: axes, levels, shapes, chunks, dtype")
+async def get_image(name: str) -> Image:
+    return await describe(name)
+
+
+@app.patch("/images/{name}", summary="Resize an image (all levels), e.g. append time points")
+async def resize_image(name: str, body: Resize) -> Image:
+    check_writable()
+    group, _, ms = await open_image(name, "r+")
+    axes = "".join(a["name"] if isinstance(a, dict) else a for a in ms["axes"])
+    if len(body.shape) != len(axes) or any(n < 1 for n in body.shape):
+        raise HTTPException(400, f"shape needs {len(axes)} positive entries")
+    async with _locks[name]:
+        for k, ds in enumerate(ms["datasets"]):
+            arr = await group.getitem(ds["path"])
+            await arr.resize(level_shape(body.shape, axes, k))
+    return await describe(name)
+
+
+@app.delete("/images/{name}", status_code=204, summary="Delete an image")
+async def delete_image(name: str):
+    check_writable()
+    await open_image(name)  # 404 if missing
+    await app.state.store.delete_dir(name)
+    return Response(status_code=204)
+
+
+@app.get(
+    "/images/{name}/levels/{level}/data",
+    summary="Stream a region as raw bytes",
+    description="`region` is comma-separated per axis: `i`, `a:b` or `:`. Omitted trailing axes mean all. "
+    "The body is C-order bytes; reshape with the `X-Shape` and `X-Dtype` headers.",
+    responses={200: {"content": BINARY}},
+    response_class=Response,
+)
+async def read_region(name: str, level: int, region: str | None = None):
+    _, _, arr = await open_level(name, level)
+    sel = parse_region(region, arr.shape)
+    dtype = np.dtype(arr.dtype)
+
+    async def body():
+        for slab in slabs(sel, arr.chunks[0]):
+            data = await arr.getitem(slab)
+            yield np.ascontiguousarray(data).tobytes()
+
+    nbytes = math.prod(s.stop - s.start for s in sel) * dtype.itemsize
+    headers = region_headers(sel, dtype) | {"Content-Length": str(nbytes)}
+    return StreamingResponse(body(), media_type="application/octet-stream", headers=headers)
+
+
+@app.put(
+    "/images/{name}/levels/{level}/data",
+    status_code=204,
+    summary="Write a region from raw bytes",
+    description="Send C-order bytes for exactly the region's shape in the level's dtype. "
+    "Writes to level 0 also update lower pyramid levels (nearest-neighbour).",
+    openapi_extra={"requestBody": {"required": True, "content": BINARY}},
+)
+async def write_region(name: str, level: int, request: Request, region: str | None = None):
+    check_writable()
+    group, ms, arr = await open_level(name, level, "r+")
+    sel = parse_region(region, arr.shape)
+    dtype = np.dtype(arr.dtype)
+    axes = "".join(a["name"] if isinstance(a, dict) else a for a in ms["axes"])
+    expected = math.prod(s.stop - s.start for s in sel) * dtype.itemsize
+    declared = request.headers.get("content-length")
+    if declared is not None and int(declared) != expected:
+        raise HTTPException(400, f"body is {declared} bytes, region needs {expected}")
+
+    stream = request.stream()
+    buf = bytearray()
+    async with _locks[name]:
+        for slab in slabs(sel, arr.chunks[0]):
+            shape = [s.stop - s.start for s in slab]
+            need = math.prod(shape) * dtype.itemsize
+            while len(buf) < need:
+                try:
+                    buf += await anext(stream)
+                except StopAsyncIteration:
+                    raise HTTPException(400, f"body ended early; region needs {expected} bytes") from None
+            data = np.frombuffer(bytes(buf[:need]), dtype=dtype).reshape(shape)
+            del buf[:need]
+            await arr.setitem(slab, data)
+            if level == 0:
+                await write_pyramid(group, ms, axes, slab, data)
+    if buf or any([c async for c in stream if c]):
+        raise HTTPException(400, f"body longer than the region's {expected} bytes")
+    return Response(status_code=204, headers=region_headers(sel, dtype))

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "OME-Zarr HTTP API",
-    "description": "Create, inspect, read and write regions of OME-Zarr images over plain HTTP. Region data travels as raw C-order bytes; shape and dtype are in the `X-Shape` and `X-Dtype` headers.",
+    "description": "Create, inspect and write regions of OME-Zarr images over plain HTTP, and read them as zarr over HTTP at `/zarr/{key}`. Write bodies are raw C-order bytes.",
     "version": "0.1.0"
   },
   "paths": {
@@ -199,70 +199,6 @@
       }
     },
     "/images/{name}/levels/{level}/data": {
-      "get": {
-        "summary": "Stream a region as raw bytes",
-        "description": "`region` is comma-separated per axis: `i`, `a:b` or `:`. Omitted trailing axes mean all. The body is C-order bytes; reshape with the `X-Shape` and `X-Dtype` headers.",
-        "operationId": "read_region_images__name__levels__level__data_get",
-        "parameters": [
-          {
-            "name": "name",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "title": "Name"
-            }
-          },
-          {
-            "name": "level",
-            "in": "path",
-            "required": true,
-            "schema": {
-              "type": "integer",
-              "title": "Level"
-            }
-          },
-          {
-            "name": "region",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Region"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/octet-stream": {
-                "schema": {
-                  "type": "string",
-                  "format": "binary"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation Error",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            }
-          }
-        }
-      },
       "put": {
         "summary": "Write a region from raw bytes",
         "description": "Send C-order bytes for exactly the region's shape in the level's dtype. Writes to level 0 also update lower pyramid levels (nearest-neighbour).",
@@ -333,8 +269,8 @@
     },
     "/zarr/{key}": {
       "get": {
-        "summary": "Raw store key (optional Zarr-compatible view, OZ_ZARR_VIEW=1)",
-        "description": "Returns a store key as stored: metadata JSON or compressed chunk bytes, so `zarr.open_group('http://host/zarr/<image>', mode='r')` works. Off by default; 404 when disabled.",
+        "summary": "Read a raw store key: metadata JSON or a compressed chunk",
+        "description": "The read path. Any zarr client can open `http://host/zarr/<image>` read-only; the Python client does this for you. Single byte ranges return 206.",
         "operationId": "zarr_key_zarr__key__get",
         "parameters": [
           {

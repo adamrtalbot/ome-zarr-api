@@ -11,7 +11,6 @@ from typing import Literal
 import numpy as np
 import zarr.api.asynchronous as za
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import StreamingResponse
 from zarr.abc.store import OffsetByteRequest, RangeByteRequest, SuffixByteRequest
 from zarr.core.buffer import default_buffer_prototype
 from zarr.storage import FsspecStore, LocalStore, MemoryStore
@@ -21,11 +20,10 @@ from .models import NAME_RE, Axis, Image, ImageSpec, Level, Resize, ServerInfo
 STORE_URL = os.environ.get("OZ_STORE", "./data")
 STORAGE_OPTIONS = json.loads(os.environ.get("OZ_STORAGE_OPTIONS", "{}"))
 READ_ONLY = os.environ.get("OZ_READ_ONLY", "").lower() in ("1", "true", "yes")
-ZARR_VIEW = os.environ.get("OZ_ZARR_VIEW", "").lower() in ("1", "true", "yes")
 
 AXIS_TYPES = {"t": "time", "c": "channel", "z": "space", "y": "space", "x": "space"}
 META_KEYS = {"zarr.json", ".zgroup", ".zattrs", ".zarray", ".zmetadata"}
-SLAB_BYTES = 32 * 2**20  # target memory per streamed read/write step
+SLAB_BYTES = 32 * 2**20  # target memory per streamed write step
 BINARY = {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}
 
 
@@ -40,8 +38,8 @@ def make_store(url: str, options: dict):
 app = FastAPI(
     title="OME-Zarr HTTP API",
     version="0.1.0",
-    description="Create, inspect, read and write regions of OME-Zarr images over plain HTTP. "
-    "Region data travels as raw C-order bytes; shape and dtype are in the `X-Shape` and `X-Dtype` headers.",
+    description="Create, inspect and write regions of OME-Zarr images over plain HTTP, and read them as "
+    "zarr over HTTP at `/zarr/{key}`. Write bodies are raw C-order bytes.",
 )
 app.state.store = make_store(STORE_URL, STORAGE_OPTIONS)
 # ponytail: per-image lock in one process; partial-chunk writes are read-modify-write.
@@ -272,28 +270,6 @@ async def delete_image(name: str):
     return Response(status_code=204)
 
 
-@app.get(
-    "/images/{name}/levels/{level}/data",
-    summary="Stream a region as raw bytes",
-    description="`region` is comma-separated per axis: `i`, `a:b` or `:`. Omitted trailing axes mean all. "
-    "The body is C-order bytes; reshape with the `X-Shape` and `X-Dtype` headers.",
-    responses={200: {"content": BINARY}},
-    response_class=Response,
-)
-async def read_region(name: str, level: int, region: str | None = None):
-    _, _, arr = await open_level(name, level)
-    sel = parse_region(region, arr.shape)
-    dtype = np.dtype(arr.dtype)
-
-    async def body():
-        for slab in slabs(sel, arr.chunks, dtype.itemsize):
-            data = await arr.getitem(slab)
-            yield np.ascontiguousarray(data).tobytes()
-
-    headers = region_headers(sel, dtype) | {"Content-Length": str(nbytes(sel, dtype.itemsize))}
-    return StreamingResponse(body(), media_type="application/octet-stream", headers=headers)
-
-
 @app.put(
     "/images/{name}/levels/{level}/data",
     status_code=204,
@@ -342,15 +318,13 @@ async def write_region(name: str, level: int, request: Request, region: str | No
 
 @app.get(
     "/zarr/{key:path}",
-    summary="Raw store key (optional Zarr-compatible view, OZ_ZARR_VIEW=1)",
-    description="Returns a store key as stored: metadata JSON or compressed chunk bytes, so "
-    "`zarr.open_group('http://host/zarr/<image>', mode='r')` works. Off by default; 404 when disabled.",
+    summary="Read a raw store key: metadata JSON or a compressed chunk",
+    description="The read path. Any zarr client can open `http://host/zarr/<image>` read-only; "
+    "the Python client does this for you. Single byte ranges return 206.",
     responses={200: {"content": BINARY}},
     response_class=Response,
 )
 async def zarr_key(key: str, request: Request):
-    if not ZARR_VIEW:
-        raise HTTPException(404, "Zarr-compatible view is disabled (set OZ_ZARR_VIEW=1)")
     if any(part in ("", ".", "..") for part in key.split("/")):
         raise HTTPException(400, "invalid key")
     # Single byte ranges only (sharded arrays read their index and inner chunks this way);

@@ -7,22 +7,28 @@ from zarr.storage import FsspecStore
 from ome_zarr_api import server
 
 
-@pytest.fixture(params=["memory", "local", "fsspec"])
-def client(request, tmp_path):
+STORES = ["memory", "local", "fsspec"]
+
+
+def use_store(kind, tmp_path):
     """memory and local use zarr's own stores; fsspec runs the FsspecStore path that s3:// uses."""
-    url = {"memory": "memory://", "local": str(tmp_path / "store"), "fsspec": f"file://{tmp_path}/store"}[request.param]
-    if request.param == "fsspec":
+    url = {"memory": "memory://", "local": str(tmp_path / "store"), "fsspec": f"file://{tmp_path}/store"}[kind]
+    if kind == "fsspec":
         server.app.state.store = FsspecStore.from_url(url, storage_options={"auto_mkdir": True})
     else:
         server.app.state.store = server.make_store(url, {})
+    server._locks.clear()  # asyncio locks bind to one event loop; each live server has its own
+
+
+@pytest.fixture(params=STORES)
+def client(request, tmp_path):
+    use_store(request.param, tmp_path)
     return TestClient(server.app)
 
 
-def get_region(client, path, region):
-    r = client.get(path, params={"region": region})
-    assert r.status_code == 200, r.text
-    shape = [int(n) for n in r.headers["X-Shape"].split(",")]
-    return np.frombuffer(r.content, dtype=r.headers["X-Dtype"]).reshape(shape)
+def stored(name, level, sel=()):
+    """Read straight from the server's store, to check what writes left there."""
+    return zarr.open_array(server.app.state.store, path=f"{name}/{level}", mode="r")[sel]
 
 
 def test_roundtrip(client):
@@ -36,16 +42,15 @@ def test_roundtrip(client):
     data = np.arange(2 * 3 * 40 * 50, dtype="uint16").reshape(2, 3, 40, 50)
     r = client.put("/images/cells/levels/0/data", params={"region": ":,:,10:50,20:70"}, content=data.tobytes())
     assert r.status_code == 204, r.text
-    assert np.array_equal(get_region(client, "/images/cells/levels/0/data", ":,:,10:50,20:70"), data)
+    assert np.array_equal(stored("cells", 0, np.s_[:, :, 10:50, 20:70]), data)
 
     # the pyramid follows level-0 writes: level-2 pixel j is level-0 pixel 4j
-    full = get_region(client, "/images/cells/levels/0/data", "")
-    assert np.array_equal(get_region(client, "/images/cells/levels/2/data", ""), full[..., ::4, ::4])
+    assert np.array_equal(stored("cells", 2), stored("cells", 0)[..., ::4, ::4])
 
     # wrong body size and out-of-range regions are rejected
     bad = client.put("/images/cells/levels/0/data", params={"region": "0,0,0:2,0:2"}, content=b"\0" * 3)
     assert bad.status_code == 400
-    assert client.get("/images/cells/levels/0/data", params={"region": "0,0,0:999"}).status_code == 400
+    assert client.put("/images/cells/levels/0/data", params={"region": "0,0,0:999"}, content=b"").status_code == 400
 
     # structure can change: add a third channel
     r = client.patch("/images/cells", json={"shape": [3, 3, 100, 120]})
@@ -86,14 +91,14 @@ def test_foreign_pyramid_is_left_alone(client):
 
     r = client.put("/images/em/levels/0/data", params={"region": "0"}, content=b"\x07" * 256)
     assert r.status_code == 204
-    assert not get_region(client, "/images/em/levels/1/data", "").any()
+    assert not stored("em", 1).any()
     assert client.patch("/images/em", json={"shape": [9, 16, 16]}).status_code == 409
 
 
-def test_client_sdk(client):
+def test_client_sdk(live_http):
     from ome_zarr_api import ApiError, Client, ImageSpec
 
-    oz = Client(http=client)
+    oz = Client(http=live_http)
     assert oz.info().read_only is False
     image = oz.create(ImageSpec(name="cells", axes="czyx", shape=[2, 4, 64, 80], chunks=[1, 1, 32, 32], levels=2))
     assert image.dims == "czyx" and image.sizes == {"c": 2, "z": 4, "y": 64, "x": 80}
@@ -125,9 +130,9 @@ def test_client_sdk(client):
         oz.get("cells")
 
 
-@pytest.fixture
-def live_http():
-    """A real uvicorn server on a thread: one event loop, real concurrent requests (dask uses threads)."""
+@pytest.fixture(params=STORES)
+def live_http(request, tmp_path):
+    """A real uvicorn server on a thread. The client reads through zarr over HTTP, so it needs a real socket."""
     import socket
     import threading
     import time
@@ -135,7 +140,7 @@ def live_http():
     import httpx
     import uvicorn
 
-    server.app.state.store = server.make_store("memory://", {})
+    use_store(request.param, tmp_path)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -169,29 +174,26 @@ def test_client_streaming_and_lazy(live_http, tmp_path):
         out[None][local] = block
     assert np.array_equal(out, full[1, :, 5:])
 
-    # download: streamed .npy that numpy can memory-map
+    # download: a .npy written block by block that numpy can memory-map
     assert image.download(tmp_path / "c0.npy", c=0) == (1, 6, 70, 90)
     assert np.array_equal(np.load(tmp_path / "c0.npy", mmap_mode="r")[0], full[0])
 
-    # to_dask: no requests until compute; results can be stored back through the API
-    requests = []
-    client.event_hooks = {"request": [requests.append], "response": []}
+    # to_dask: lazy (sees a write made after it was built), pickles, and stores back through the API
+    import pickle
+
     mip = image.to_dask(c=0).max(axis=0)
-    assert requests == [] and mip.shape == (70, 90)
-    assert np.array_equal(mip.compute(), full[0].max(axis=0))
-    assert len(requests) > 1
+    assert mip.shape == (70, 90)
+    full[0, 0, 0, 0] = 999
+    image[0, 0, 0, 0] = 999
+    assert np.array_equal(pickle.loads(pickle.dumps(mip)).compute(), full[0].max(axis=0))
 
     target = oz.create(name="mip", axes="yx", shape=[70, 90], chunks=[32, 32])
     da.store(mip.rechunk((32, 32)), target.levels[0], lock=False)  # concurrent PUTs
     assert np.array_equal(target[...], full[0].max(axis=0))
 
 
-
-def test_zarr_view_keys(client, monkeypatch):
+def test_zarr_view_keys(client):
     client.post("/images", json={"name": "img", "shape": [64, 64], "axes": "yx"})
-    monkeypatch.setattr(server, "ZARR_VIEW", False)
-    assert client.get("/zarr/img/zarr.json").status_code == 404
-    monkeypatch.setattr(server, "ZARR_VIEW", True)
 
     meta = client.get("/zarr/img/zarr.json")
     assert meta.headers["content-type"] == "application/json" and meta.json()["zarr_format"] == 3
@@ -208,10 +210,9 @@ def test_zarr_view_keys(client, monkeypatch):
         assert (r.status_code, r.content) == (206, expected), header
 
 
-def test_zarr_view_over_http(live_http, monkeypatch):
+def test_zarr_view_over_http(live_http):
     from ome_zarr_api import Client
 
-    monkeypatch.setattr(server, "ZARR_VIEW", True)
     client = live_http
     base = f"{str(client.base_url).rstrip('/')}/zarr"
     image = Client(http=client).create(name="grad", axes="yx", shape=[512, 512], chunks=[256, 256], levels=2)
@@ -227,10 +228,9 @@ def test_zarr_view_over_http(live_http, monkeypatch):
     sharded.create_array("0", shape=(128, 128), chunks=(32, 32), shards=(128, 128), dtype="uint16")[:] = full[:128, :128]
     assert np.array_equal(zarr.open_group(f"{base}/sh", mode="r")["0"][40:50, 70:90], full[40:50, 70:90])
 
-    # bandwidth for the whole of level 0: compressed chunk keys vs the slice API's raw bytes
+    # bandwidth for the whole of level 0: compressed chunk keys vs the raw pixels a region read used to send
     chunks = [client.get(f"/zarr/grad/0/c/{i}/{j}") for i in range(2) for j in range(2)]
     assert all(r.status_code == 200 for r in chunks)
     chunk_bytes = sum(len(r.content) for r in chunks)
-    raw_bytes = len(client.get("/images/grad/levels/0/data").content)
-    print(f"\nzarr view {chunk_bytes} B vs slice API {raw_bytes} B ({raw_bytes / chunk_bytes:.0f}x)")
-    assert chunk_bytes < raw_bytes / 10
+    print(f"\nzarr chunks {chunk_bytes} B vs raw pixels {full.nbytes} B ({full.nbytes / chunk_bytes:.0f}x)")
+    assert chunk_bytes < full.nbytes / 10

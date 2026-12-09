@@ -54,7 +54,8 @@ class Level(BaseModel):
     shape: list[int]
     chunks: list[int]
     dtype: str = Field(description="NumPy dtype string, e.g. '<u2'.")
-    scale: list[float]
+    scale: list[float] = Field(description="Physical pixel spacing per axis.")
+    translation: list[float] = Field(description="Physical position of pixel 0 per axis.")
 
 
 class Image(BaseModel):

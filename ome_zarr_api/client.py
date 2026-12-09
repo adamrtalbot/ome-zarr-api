@@ -12,7 +12,8 @@ Large data:
 
     for where, block in image.iter_blocks(c=0): ...   # one chunk-sized block at a time
     image.download("c0.npy", c=0)                     # write to disk, then np.load(..., mmap_mode="r")
-    lazy = image.to_dask()                            # lazy dask array; needs the `dask` extra
+    lazy = image.to_dask()                            # lazy dask array
+    cells = image.to_xarray()                         # lazy, labelled, physical coordinates
 
 Reads open the level with zarr over HTTP (`/zarr/...`), so compressed chunks travel on the wire.
 Writes go through the server's region PUT, which validates and keeps the pyramid in step.
@@ -26,8 +27,10 @@ import os
 from collections.abc import Iterator, Sequence
 from typing import Any
 
+import dask.array as da
 import httpx
 import numpy as np
+import xarray as xr
 import zarr
 from pydantic import PrivateAttr
 
@@ -181,8 +184,6 @@ class Level(models.Level):
 
         Chunks default to the zarr chunks. Write results back with `dask.array.store(result, other_level)`.
         The array pickles, so process-based schedulers work."""
-        import dask.array as da
-
         arr = da.from_zarr(self._zarr(), chunks=tuple(chunks) if chunks else None)
         if region is None and not sel:
             return arr
@@ -191,6 +192,28 @@ class Level(models.Level):
     def write(self, data, **sel) -> None:
         """Write by axis name, e.g. `level.write(plane, c=0, z=10)`."""
         self[self._key(sel)] = data
+
+
+    def to_xarray(self) -> xr.DataArray:
+        """A lazy, labelled xarray view of this level.
+
+        Dimensions are the axis names; coordinates are physical positions from the OME scale and
+        translation (channels stay integer indices). Select with `.sel(z=5.0, method="nearest")`;
+        nothing downloads until `.compute()` or `.values`."""
+        coords = {}
+        for i, (axis, n) in enumerate(zip(self._image.axes, self.shape)):
+            if axis.type == "channel":
+                coords[axis.name] = np.arange(n)
+            else:
+                values = self.translation[i] + self.scale[i] * np.arange(n)
+                coords[axis.name] = (axis.name, values, {"units": axis.unit} if axis.unit else {})
+        return xr.DataArray(
+            self.to_dask(),
+            dims=list(self._image.dims),
+            coords=coords,
+            name=self._image.name,
+            attrs={"level": self.index, "ome_version": self._image.ome_version},
+        )
 
 
 class Image(models.Image):
@@ -243,6 +266,9 @@ class Image(models.Image):
 
     def to_dask(self, region: Any = None, *, chunks: Sequence[int] | None = None, **sel):
         return self.levels[0].to_dask(region, chunks=chunks, **sel)
+
+    def to_xarray(self) -> xr.DataArray:
+        return self.levels[0].to_xarray()
 
     def resize(self, shape: list[int] | None = None, **sizes: int) -> Image:
         """Resize every level. Give a full shape, or change named axes: `image.resize(c=3)`."""

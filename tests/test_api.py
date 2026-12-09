@@ -234,3 +234,27 @@ def test_zarr_view_over_http(live_http):
     chunk_bytes = sum(len(r.content) for r in chunks)
     print(f"\nzarr chunks {chunk_bytes} B vs raw pixels {full.nbytes} B ({full.nbytes / chunk_bytes:.0f}x)")
     assert chunk_bytes < full.nbytes / 10
+
+
+def test_client_xarray(live_http):
+    from ome_zarr_api import Client
+
+    oz = Client(http=live_http)
+    image = oz.create(name="xr", axes="czyx", shape=[2, 4, 40, 60], chunks=[1, 1, 16, 16],
+                      scale=[1, 2.0, 0.5, 0.25], levels=2)
+    full = np.random.default_rng(1).integers(0, 1000, size=image.shape, dtype="uint16")
+
+    cells = image.to_xarray()  # built before any data exists: proves it reads lazily
+    image[...] = full
+    assert cells.dims == ("c", "z", "y", "x") and cells.shape == image.shape
+    assert list(cells.c.values) == [0, 1]
+    assert cells.z.values.tolist() == [0.0, 2.0, 4.0, 6.0] and cells.z.attrs["units"] == "micrometer"
+
+    # select in physical units
+    sub = cells.sel(c=1, z=4.1, method="nearest").sel(y=slice(5.0, 9.75))
+    assert np.array_equal(sub.values, full[1, 2, 10:20])
+
+    # level 1: same physical extent, coarser spacing
+    coarse = image.levels[1].to_xarray()
+    assert coarse.y.values[1] == 1.0 and coarse.shape == (2, 4, 20, 30)
+    assert np.array_equal(coarse.sel(c=0, z=0).values, full[0, 0, ::2, ::2])

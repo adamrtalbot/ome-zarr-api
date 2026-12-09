@@ -90,7 +90,9 @@ async def describe(name: str) -> Image:
     arrays = await asyncio.gather(*(group.getitem(ds["path"]) for ds in ms["datasets"]))
     levels = []
     for ds, arr in zip(ms["datasets"], arrays):
-        scale = next((t["scale"] for t in ds.get("coordinateTransformations", []) if t["type"] == "scale"), [])
+        transforms = {t["type"]: t for t in ds.get("coordinateTransformations", [])}
+        scale = transforms.get("scale", {}).get("scale", [1.0] * arr.ndim)
+        translation = transforms.get("translation", {}).get("translation", [0.0] * arr.ndim)
         levels.append(
             Level(
                 path=ds["path"],
@@ -98,6 +100,7 @@ async def describe(name: str) -> Image:
                 chunks=list(arr.chunks),
                 dtype=np.dtype(arr.dtype).str,
                 scale=scale,
+                translation=translation,
             )
         )
     axes = [Axis.model_validate(a) if isinstance(a, dict) else Axis(name=a) for a in ms["axes"]]

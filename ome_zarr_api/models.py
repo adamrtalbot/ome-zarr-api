@@ -67,7 +67,3 @@ class Image(BaseModel):
 class ServerInfo(BaseModel):
     store: str
     read_only: bool
-
-
-class Error(BaseModel):
-    detail: str

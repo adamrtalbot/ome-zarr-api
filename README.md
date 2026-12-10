@@ -194,10 +194,6 @@ uv run python -c "import json; from ome_zarr_api.server import app; print(json.d
 - Readers are tested only with zarr-python and TensorStore. napari, ome-zarr-py and Neuroglancer are untested.
 - `to_dask()` and `to_xarray()` arrays pickle; tested with dask's process scheduler, not a distributed cluster.
 
-## Open questions
-
-- **Region reads for clients without zarr.** This branch removed `GET /images/{name}/levels/{level}/data`, which returned raw pixels to any HTTP client. Bring it back if thin clients matter more than one read path. The cost is uncompressed pixels on the wire and decompression on the server.
-
 ## Prior art
 
 In a short search I found none that combine region writes and pyramid upkeep with zarr reads over HTTP, though I may have missed one.

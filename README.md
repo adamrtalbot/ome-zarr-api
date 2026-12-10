@@ -5,15 +5,29 @@ An HTTP server in front of OME-Zarr images, plus a Python SDK. The server holds 
 > [!WARNING]
 > **This is a vibe-coded proof of concept, not a real system.** It exists to test whether the idea has merit. There is no authentication, no production hardening, and nothing is tested beyond what this README says. Don't put data you care about behind it.
 
-## One URL, any client
+## Why
 
-Reading straight from S3 means every reader needs the bucket path, an S3 driver and credentials:
+OME-Zarr is fast because clients read chunks straight from POSIX or object storage. The cost is that every client has to know the storage layer: the bucket path, an S3 or GCS driver, credentials, and how chunk keys map to pixels. Writers carry the structure too. Nothing stops a writer from leaving lower pyramid levels stale, writing the wrong dtype, or resizing one level and not the others.
+
+This server moves those concerns to one place:
+
+| Concern | Direct chunk access | This server |
+|---|---|---|
+| Client needs | zarr + store driver + credentials | any Zarr v3 client and a URL |
+| Storage location | baked into every client | server config (`OZ_STORE`) |
+| Reads | chunk keys from storage | the same compressed chunks, at `/zarr/...` |
+| Writes | chunk keys | pixel regions (`region=0,10,0:512,0:512`) |
+| Validation | none | shape, dtype, bounds and body size checked per write |
+| Pyramid | writer updates each level | level-0 writes update lower levels |
+| Resize | each level by hand | one `PATCH` resizes every level |
+
+Reading straight from S3:
 
 ```python
 zarr.open_group("s3://lab-bucket/projects/2026/cells.ome.zarr", storage_options={"key": "...", "secret": "..."})
 ```
 
-Through the server, the data can sit on S3, GCS or a laptop, and every reader opens the same URL with no credentials:
+Through the server, the data can sit on S3, GCS or a laptop, and every reader opens one URL:
 
 ```python
 url = "http://localhost:8000/zarr/cells"
@@ -32,9 +46,7 @@ from ome_zarr_api import Client
 tile = Client("http://localhost:8000")["cells"][0, 10, :256, :256]
 ```
 
-All three read the same compressed chunks. Moving the data means changing `OZ_STORE` on the server, not the readers. Responses carry CORS headers, so browser viewers can fetch chunks from another origin.
-
-Writes go through a region `PUT` in pixel coordinates. The server checks shape, dtype, bounds and body size, updates the lower pyramid levels from level-0 writes, and resizes every level in one `PATCH`.
+All three get the same pixels. To move the data, change `OZ_STORE` on the server; readers keep the same URL. Responses carry CORS headers, so browser viewers can fetch chunks from another origin.
 
 Chunks travel compressed. A smooth 512x512 uint16 test image sends 3,727 bytes instead of 524,288 (about 140x less). With Gaussian noise (sigma 20) it is about 1.9x less, and uniform random pixels save nothing. The saving depends on how well your data compresses.
 
@@ -102,7 +114,7 @@ curl -X DELETE localhost:8000/images/cells
 uv add git+https://github.com/adamrtalbot/ome-zarr-api
 ```
 
-The client shares the server's pydantic models, so specs are validated before they are sent. Images and levels index like numpy arrays. Reads use zarr over HTTP; writes use the region `PUT`.
+The client shares the server's pydantic models, so it validates specs before sending them. Images and levels index like numpy arrays. Reads use zarr over HTTP; writes use the region `PUT`.
 
 ```python
 import numpy as np

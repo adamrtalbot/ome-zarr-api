@@ -79,6 +79,50 @@ def test_slabs_are_bounded_and_c_ordered(monkeypatch):
     assert np.array_equal(joined, full[sel].ravel())
 
 
+def test_region_read(client, monkeypatch):
+    client.post("/images", json={"name": "img", "axes": "zyx", "shape": [3, 100, 90], "chunks": [1, 32, 32]})
+    full = np.arange(3 * 100 * 90, dtype="uint16").reshape(3, 100, 90)
+    assert client.put("/images/img/levels/0/data", content=full.tobytes()).status_code == 204
+
+    raw = {"accept-encoding": "identity"}
+    r = client.get("/images/img/levels/0/data", params={"region": "1,5:95,3:80"}, headers=raw)
+    assert r.status_code == 200 and "content-encoding" not in r.headers
+    assert (r.headers["x-shape"], r.headers["x-dtype"], r.headers["x-region"]) == ("1,90,77", "<u2", "1:2,5:95,3:80")
+    assert r.headers["content-length"] == str(1 * 90 * 77 * 2)
+    assert np.array_equal(np.frombuffer(r.content, "<u2").reshape(1, 90, 77), full[1:2, 5:95, 3:80])
+
+    # memory-bounded: tiny slabs still stream the region in C order
+    monkeypatch.setattr(server, "SLAB_BYTES", 4096)
+    r = client.get("/images/img/levels/0/data", params={"region": ":,5:95"}, headers=raw)
+    assert np.array_equal(np.frombuffer(r.content, "<u2").reshape(3, 90, 90), full[:, 5:95])
+
+    for bad in ("0,0:999", "3", "0,5:5", "0,0,0,0", "x"):
+        assert client.get("/images/img/levels/0/data", params={"region": bad}).status_code == 400, bad
+    assert client.get("/images/img/levels/1/data").status_code == 404
+    assert client.get("/images/nope/levels/0/data").status_code == 404
+
+
+def test_region_read_gzip(client):
+    client.post("/images", json={"name": "img", "axes": "yx", "shape": [512, 512], "chunks": [256, 256]})
+    full = (np.add.outer(np.arange(512), np.arange(512)) // 4).astype("uint16")
+    client.put("/images/img/levels/0/data", content=full.tobytes())
+
+    with client.stream("GET", "/images/img/levels/0/data", headers={"accept-encoding": "gzip"}) as r:
+        wire = b"".join(r.iter_raw())
+        assert r.headers["content-encoding"] == "gzip" and "content-length" not in r.headers
+        assert r.headers["x-shape"] == "512,512"
+    import gzip
+    assert gzip.decompress(wire) == full.tobytes() and len(wire) < full.nbytes / 10
+
+    # /zarr/ keys are never gzipped: whole chunks pass through and byte ranges stay 206 on the raw bytes
+    chunk = client.get("/zarr/img/0/c/0/0", headers={"accept-encoding": "identity"}).content
+    assert len(chunk) > 500
+    whole = client.get("/zarr/img/0/c/0/0", headers={"accept-encoding": "gzip"})
+    assert "content-encoding" not in whole.headers and whole.content == chunk
+    part = client.get("/zarr/img/0/c/0/0", headers={"accept-encoding": "gzip", "range": "bytes=0-99"})
+    assert (part.status_code, part.content) == (206, chunk[:100]) and "content-encoding" not in part.headers
+
+
 def test_foreign_pyramid_is_left_alone(client):
     # A pyramid that also halves z (like many public datasets) must not get y/x-only updates.
     store = server.app.state.store
@@ -284,6 +328,10 @@ def test_cors(client):
         "origin": "https://example.org", "access-control-request-method": "GET",
         "access-control-request-headers": "range"})
     assert pre.status_code == 200 and "range" in pre.headers["access-control-allow-headers"].lower()
+    # browser fetch can only read the region headers if they are exposed
+    r = client.get("/images/img/levels/0/data", headers={"origin": "https://example.org"})
+    exposed = r.headers["access-control-expose-headers"].lower()
+    assert all(h in exposed for h in ("x-shape", "x-dtype", "x-region"))
 
 
 def test_independent_reader_tensorstore(live_http):

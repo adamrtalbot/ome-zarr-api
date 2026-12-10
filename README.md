@@ -1,6 +1,6 @@
 # ome-zarr-api
 
-An HTTP server in front of OME-Zarr images, plus a Python SDK. The server holds the storage location and credentials; readers open an image from one URL with any Zarr v3 client.
+An HTTP server in front of OME-Zarr images, plus a Python SDK. The server holds the storage location and credentials; readers open an image from one URL with any Zarr v3 client, or fetch raw pixel regions with plain HTTP.
 
 > [!WARNING]
 > **This is a vibe-coded proof of concept, not a real system.** It exists to test whether the idea has merit. There is no authentication, no production hardening, and nothing is tested beyond what this README says. Don't put data you care about behind it.
@@ -13,9 +13,9 @@ This server moves those concerns to one place:
 
 | Concern | Direct chunk access | This server |
 |---|---|---|
-| Client needs | zarr + store driver + credentials | any Zarr v3 client and a URL |
+| Client needs | zarr + store driver + credentials | any Zarr v3 client and a URL, or just HTTP |
 | Storage location | baked into every client | server config (`OZ_STORE`) |
-| Reads | chunk keys from storage | the same compressed chunks, at `/zarr/...` |
+| Reads | chunk keys from storage | the same compressed chunks at `/zarr/...`, or pixel regions |
 | Writes | chunk keys | pixel regions (`region=0,10,0:512,0:512`) |
 | Validation | none | shape, dtype, bounds and body size checked per write |
 | Pyramid | writer updates each level | level-0 writes update lower levels |
@@ -49,6 +49,31 @@ tile = Client("http://localhost:8000")["cells"][0, 10, :256, :256]
 All three get the same pixels. To move the data, change `OZ_STORE` on the server; readers keep the same URL. Responses carry CORS headers, so browser viewers can fetch chunks from another origin.
 
 Chunks travel compressed. A smooth 512x512 uint16 test image sends 3,727 bytes instead of 524,288 (about 140x less). With Gaussian noise (sigma 20) it is about 1.9x less, and uniform random pixels save nothing. The saving depends on how well your data compresses.
+
+## Thin clients
+
+For clients with no zarr library (curl, a browser, a language without zarr), `GET /images/{name}/levels/{level}/data?region=...` returns the region as raw C-order bytes. `X-Shape`, `X-Dtype` and `X-Region` describe the layout. Send `Accept-Encoding: gzip` and the server gzips the body.
+
+```bash
+curl --compressed -D - -o tile.bin 'localhost:8000/images/cells/levels/0/data?region=0,10,0:256,0:256'
+```
+
+```js
+const r = await fetch("http://localhost:8000/images/cells/levels/0/data?region=0,10,0:256,0:256");
+const shape = r.headers.get("X-Shape").split(",").map(Number);    // [1, 1, 256, 256]
+const types = { "|u1": Uint8Array, "<u2": Uint16Array, "<i2": Int16Array, "<f4": Float32Array };
+const pixels = new types[r.headers.get("X-Dtype")](await r.arrayBuffer());  // little-endian hosts
+```
+
+Bytes on the wire for one 512x512 uint16 level: a plain region read, a gzipped one, and the four zarr chunks.
+
+| Image | Raw | gzip | zarr chunks |
+|---|---|---|---|
+| Smooth gradient | 524,288 | 3,860 | 3,727 |
+| Gradient + Gaussian noise (sigma 20) | 524,288 | 297,958 | 274,291 |
+| Uniform random | 524,288 | 524,478 | 524,336 |
+
+Tradeoffs: the server decompresses every chunk and gzips it again, gzip lands a few percent above the zarr codec, and the client gets no lazy reads or chunk caching.
 
 ## Quick start
 
@@ -84,10 +109,11 @@ uv run uvicorn ome_zarr_api.server:app
 | `GET` | `/images/{name}` | Axes, levels, shapes, chunks, dtype, scale |
 | `PATCH` | `/images/{name}` | Resize all levels |
 | `DELETE` | `/images/{name}` | Delete an image |
+| `GET` | `/images/{name}/levels/{level}/data?region=…` | Read a region as raw C-order bytes |
 | `PUT` | `/images/{name}/levels/{level}/data?region=…` | Write a region from raw C-order bytes |
 | `GET` | `/zarr/{key}` | Read a store key: metadata JSON or a compressed chunk |
 
-`region` has one entry per axis: `i` (one index, axis kept), `a:b` (half-open) or `:`. Omitted trailing axes mean the whole axis. The write response echoes the layout in `X-Shape`, `X-Dtype` and `X-Region` headers. The server consumes write bodies in pieces of about 32 MiB, so a large write never sits whole in memory.
+`region` has one entry per axis: `i` (one index, axis kept), `a:b` (half-open) or `:`. Omitted trailing axes mean the whole axis. Reads and writes report the layout in `X-Shape`, `X-Dtype` and `X-Region` headers. The server streams region bodies in pieces of about 32 MiB, so a large read or write never sits whole in memory.
 
 ```bash
 curl -X POST localhost:8000/images -H 'content-type: application/json' -d '{
@@ -100,7 +126,8 @@ head -c $((256*256*2)) /dev/urandom > tile.bin
 curl -X PUT 'localhost:8000/images/cells/levels/0/data?region=0,10,0:256,0:256' \
   -H 'content-type: application/octet-stream' --data-binary @tile.bin
 
-curl localhost:8000/zarr/cells/0/zarr.json    # pixel reads need a zarr client
+curl -o tile.bin 'localhost:8000/images/cells/levels/0/data?region=0,10,0:256,0:256'
+curl localhost:8000/zarr/cells/0/zarr.json
 
 curl -X PATCH localhost:8000/images/cells -H 'content-type: application/json' \
   -d '{"shape": [3, 64, 1024, 1024]}'
@@ -183,7 +210,7 @@ uv run python -c "import json; from ome_zarr_api.server import app; print(json.d
 ## Limits
 
 - Zarr v3 with OME-Zarr 0.5 metadata only. `/images/` answers `422` for a Zarr v2 image and `/zarr/` can't serve one.
-- Readers need a Zarr v3 client. A bare HTTP client can fetch keys but must decode chunks itself. The SDK pulls in zarr-python, fsspec and aiohttp.
+- Lazy and chunked readers need a Zarr v3 client. A bare HTTP client reads whole regions, or fetches `/zarr/` keys and decodes chunks itself. The SDK pulls in zarr-python, fsspec and aiohttp.
 - `/zarr/` is read-only, skips validation and exposes every key under `OZ_STORE` to anyone who can reach the server. It has no directory listing, so readers open a known image URL. It answers single byte ranges (used by sharded arrays); multi-range requests get the whole key.
 - Pyramids must halve `y` and `x` per level. Other layouts (many public datasets also halve `z`) still read and write, but level-0 writes leave lower levels alone and `PATCH` returns `409`. Writes to a lower level touch only that level.
 - Writes take a per-image lock that only works within one process; several workers would need an external lock.

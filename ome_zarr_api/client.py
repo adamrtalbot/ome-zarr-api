@@ -11,9 +11,12 @@
 Large data:
 
     for where, block in image.iter_blocks(c=0): ...   # one chunk-sized block at a time
-    image.download("c0.npy", c=0)                     # stream to disk, then np.load(..., mmap_mode="r")
+    image.download("c0.npy", c=0)                     # write to disk, then np.load(..., mmap_mode="r")
     lazy = image.to_dask()                            # lazy dask array
     cells = image.to_xarray()                         # lazy, labelled, physical coordinates
+
+Reads open the level with zarr over HTTP (`/zarr/...`), so compressed chunks travel on the wire.
+Writes go through the server's region PUT, which validates and keeps the pyramid in step.
 """
 
 from __future__ import annotations
@@ -28,6 +31,7 @@ import dask.array as da
 import httpx
 import numpy as np
 import xarray as xr
+import zarr
 from pydantic import PrivateAttr
 
 from . import models
@@ -88,6 +92,7 @@ class Level(models.Level):
 
     _image: Image = PrivateAttr()
     _index: int = PrivateAttr()
+    _array: Any = PrivateAttr(default=None)
 
     @property
     def index(self) -> int:
@@ -104,6 +109,13 @@ class Level(models.Level):
     def _url(self) -> str:
         return f"/images/{self._image.name}/levels/{self.index}/data"
 
+    def _zarr(self) -> zarr.Array:
+        """This level as a read-only zarr array over HTTP, opened once and cached."""
+        if self._array is None:
+            base = str(self._image._client._http.base_url).rstrip("/")
+            self._array = zarr.open_array(f"{base}/zarr/{self._image.name}/{self.path}", mode="r")
+        return self._array
+
     def _key(self, sel: dict[str, Any]) -> tuple:
         names = self._image.dims
         unknown = set(sel) - set(names)
@@ -113,9 +125,7 @@ class Level(models.Level):
 
     def __getitem__(self, key) -> np.ndarray:
         slices, dropped = _region(key, self.shape)
-        query = ",".join(f"{s.start}:{s.stop}" for s in slices)
-        r = _check(self._image._client._http.get(self._url(), params={"region": query}))
-        data = np.frombuffer(r.content, dtype=self.numpy_dtype).reshape([s.stop - s.start for s in slices])
+        data = self._zarr()[tuple(slices)]
         return data.squeeze(axis=tuple(dropped)) if dropped else data
 
     def __setitem__(self, key, value) -> None:
@@ -143,7 +153,7 @@ class Level(models.Level):
     def iter_blocks(
         self, region: Any = None, *, block: Sequence[int] | None = None, **sel
     ) -> Iterator[tuple[tuple[slice, ...], np.ndarray]]:
-        """Yield `(where, data)` for each block of a region, one request per block.
+        """Yield `(where, data)` for each block of a region, one read per block.
 
         Blocks follow the chunk grid (or `block`, a shape in pixels), so memory stays at one block.
         `where` is the block's position in level coordinates; `data` keeps every axis."""
@@ -158,31 +168,23 @@ class Level(models.Level):
             yield where, self[where]
 
     def download(self, path: str | os.PathLike, region: Any = None, **sel) -> tuple[int, ...]:
-        """Stream a region to a `.npy` file without holding it in memory. Returns its shape.
+        """Write a region to a `.npy` file block by block, without holding it in memory. Returns its shape.
 
         Open it lazily with `np.load(path, mmap_mode="r")`."""
         slices = self._slices(region, sel)
-        shape = tuple(s.stop - s.start for s in slices)
-        query = ",".join(f"{s.start}:{s.stop}" for s in slices)
-        header = {"descr": np.lib.format.dtype_to_descr(self.numpy_dtype), "fortran_order": False, "shape": shape}
-        with open(path, "wb") as f, self._image._client._http.stream("GET", self._url(), params={"region": query}) as r:
-            if r.is_error:
-                r.read()
-                _check(r)
-            np.lib.format.write_array_header_2_0(f, header)
-            for part in r.iter_bytes():
-                f.write(part)
-        return shape
+        out = np.lib.format.open_memmap(path, mode="w+", dtype=self.numpy_dtype,
+                                        shape=tuple(s.stop - s.start for s in slices))
+        for where, block in self.iter_blocks(tuple(slices)):
+            out[tuple(slice(w.start - s.start, w.stop - s.start) for w, s in zip(where, slices))] = block
+        out.flush()
+        return out.shape
 
     def to_dask(self, region: Any = None, *, chunks: Sequence[int] | None = None, **sel):
         """A lazy dask array over this level. Nothing is fetched until you compute.
 
-        Each dask chunk is one request; chunks default to the zarr chunks. Write results back with
-        `dask.array.store(result, other_level)`. Uses dask's threaded scheduler; the array does not
-        pickle, so it won't ship to a distributed cluster."""
-        # meta stops dask probing the source with an empty read
-        meta = np.empty((0,) * self.ndim, dtype=self.numpy_dtype)
-        arr = da.from_array(_DaskSource(self), chunks=tuple(chunks or self.chunks), name=False, asarray=False, meta=meta)
+        Chunks default to the zarr chunks. Write results back with `dask.array.store(result, other_level)`.
+        The array pickles, so process-based schedulers work."""
+        arr = da.from_zarr(self._zarr(), chunks=tuple(chunks) if chunks else None)
         if region is None and not sel:
             return arr
         return arr[region if region is not None else self._key(sel)]
@@ -212,16 +214,6 @@ class Level(models.Level):
             name=self._image.name,
             attrs={"level": self.index, "ome_version": self._image.ome_version},
         )
-
-
-class _DaskSource:
-    """The array protocol dask.from_array needs, backed by HTTP region reads."""
-
-    def __init__(self, level: Level):
-        self.level, self.shape, self.dtype, self.ndim = level, tuple(level.shape), level.numpy_dtype, level.ndim
-
-    def __getitem__(self, key) -> np.ndarray:
-        return self.level[key]
 
 
 class Image(models.Image):

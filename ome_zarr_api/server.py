@@ -4,13 +4,16 @@ import asyncio
 import json
 import math
 import os
+import re
 from collections import defaultdict
 from typing import Literal
 
 import numpy as np
 import zarr.api.asynchronous as za
 from fastapi import FastAPI, HTTPException, Request, Response
-from fastapi.responses import StreamingResponse
+from fastapi.middleware.cors import CORSMiddleware
+from zarr.abc.store import OffsetByteRequest, RangeByteRequest, SuffixByteRequest
+from zarr.core.buffer import default_buffer_prototype
 from zarr.storage import FsspecStore, LocalStore, MemoryStore
 
 from .models import NAME_RE, Axis, Image, ImageSpec, Level, Resize, ServerInfo
@@ -21,7 +24,7 @@ READ_ONLY = os.environ.get("OZ_READ_ONLY", "").lower() in ("1", "true", "yes")
 
 AXIS_TYPES = {"t": "time", "c": "channel", "z": "space", "y": "space", "x": "space"}
 META_KEYS = {"zarr.json", ".zgroup", ".zattrs", ".zarray", ".zmetadata"}
-SLAB_BYTES = 32 * 2**20  # target memory per streamed read/write step
+SLAB_BYTES = 32 * 2**20  # target memory per streamed write step
 BINARY = {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}
 
 
@@ -36,8 +39,16 @@ def make_store(url: str, options: dict):
 app = FastAPI(
     title="OME-Zarr HTTP API",
     version="0.1.0",
-    description="Create, inspect, read and write regions of OME-Zarr images over plain HTTP. "
-    "Region data travels as raw C-order bytes; shape and dtype are in the `X-Shape` and `X-Dtype` headers.",
+    description="Create, inspect and write regions of OME-Zarr images over plain HTTP, and read them as "
+    "zarr over HTTP at `/zarr/{key}`. Write bodies are raw C-order bytes.",
+)
+# Browser viewers (Neuroglancer, Viv, zarrita.js) fetch chunks cross-origin and send Range headers.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["Content-Length", "Content-Range", "Accept-Ranges", "X-Shape", "X-Dtype", "X-Region"],
 )
 app.state.store = make_store(STORE_URL, STORAGE_OPTIONS)
 # ponytail: per-image lock in one process; partial-chunk writes are read-modify-write.
@@ -64,22 +75,29 @@ def level_shape(shape: list[int], axes: str, level: int) -> list[int]:
 
 
 def multiscales(attrs: dict) -> tuple[str, dict]:
-    """Return (version, first multiscale) for NGFF 0.5 (attrs['ome']) or 0.4 (top-level)."""
-    if "ome" in attrs:
-        return attrs["ome"].get("version", "?"), attrs["ome"]["multiscales"][0]
-    if "multiscales" in attrs:
-        ms = attrs["multiscales"][0]
-        return ms.get("version", "0.4"), ms
-    raise KeyError("no multiscales metadata")
+    """Return (version, first multiscale) from NGFF 0.5+ metadata, which lives under attrs['ome']."""
+    if "ome" not in attrs:
+        raise KeyError("no OME-Zarr 0.5+ multiscales metadata")
+    return attrs["ome"].get("version", "?"), attrs["ome"]["multiscales"][0]
+
+
+V3_ONLY = "this server needs Zarr v3 (OME-Zarr 0.5) images"
 
 
 async def open_image(name: str, mode: Literal["r", "r+"] = "r"):
     check_name(name)
     try:
         group = await za.open_group(app.state.store, path=name, mode=mode)
+    except FileNotFoundError as e:
+        raise HTTPException(404, f"image '{name}' not found") from e
+    except ValueError as e:  # e.g. a zarr_format this zarr-python release can't parse yet
+        raise HTTPException(422, f"image '{name}': unsupported zarr metadata ({e}); {V3_ONLY}") from e
+    if group.metadata.zarr_format < 3:
+        raise HTTPException(422, f"image '{name}' is Zarr v{group.metadata.zarr_format}; {V3_ONLY}")
+    try:
         version, ms = multiscales(group.attrs)
-    except (FileNotFoundError, KeyError) as e:
-        raise HTTPException(404, f"image '{name}' not found or not OME-Zarr") from e
+    except KeyError as e:
+        raise HTTPException(404, f"image '{name}' is not OME-Zarr 0.5+") from e
     return group, version, ms
 
 
@@ -271,28 +289,6 @@ async def delete_image(name: str):
     return Response(status_code=204)
 
 
-@app.get(
-    "/images/{name}/levels/{level}/data",
-    summary="Stream a region as raw bytes",
-    description="`region` is comma-separated per axis: `i`, `a:b` or `:`. Omitted trailing axes mean all. "
-    "The body is C-order bytes; reshape with the `X-Shape` and `X-Dtype` headers.",
-    responses={200: {"content": BINARY}},
-    response_class=Response,
-)
-async def read_region(name: str, level: int, region: str | None = None):
-    _, _, arr = await open_level(name, level)
-    sel = parse_region(region, arr.shape)
-    dtype = np.dtype(arr.dtype)
-
-    async def body():
-        for slab in slabs(sel, arr.chunks, dtype.itemsize):
-            data = await arr.getitem(slab)
-            yield np.ascontiguousarray(data).tobytes()
-
-    headers = region_headers(sel, dtype) | {"Content-Length": str(nbytes(sel, dtype.itemsize))}
-    return StreamingResponse(body(), media_type="application/octet-stream", headers=headers)
-
-
 @app.put(
     "/images/{name}/levels/{level}/data",
     status_code=204,
@@ -337,3 +333,41 @@ async def write_region(name: str, level: int, request: Request, region: str | No
     if buf or any([c async for c in stream if c]):
         raise HTTPException(400, f"body longer than the region's {expected} bytes")
     return Response(status_code=204, headers=region_headers(sel, dtype))
+
+
+@app.get(
+    "/zarr/{key:path}",
+    summary="Read a raw store key: metadata JSON or a compressed chunk",
+    description="The read path. Any zarr client can open `http://host/zarr/<image>` read-only; "
+    "the Python client does this for you. Single byte ranges return 206.",
+    responses={200: {"content": BINARY}},
+    response_class=Response,
+)
+async def zarr_key(key: str, request: Request):
+    if any(part in ("", ".", "..") for part in key.split("/")):
+        raise HTTPException(400, "invalid key")
+    if key.rsplit("/", 1)[-1] in META_KEYS - {"zarr.json"}:
+        # Zarr v2 metadata: hiding it makes v2 images unreadable through the view, at no cost per request.
+        # 404, not 4xx-other: zarr clients probe these keys when opening v3 data and treat 404 as "absent".
+        raise HTTPException(404, f"Zarr v2 metadata is not served; {V3_ONLY}")
+    # Single byte ranges only (sharded arrays read their index and inner chunks this way);
+    # anything else gets the whole key, which HTTP allows.
+    m = re.fullmatch(r"bytes=(\d*)-(\d*)", request.headers.get("range", ""))
+    first, last = m.groups() if m else ("", "")
+    byte_range = (
+        RangeByteRequest(int(first), int(last) + 1) if first and last
+        else OffsetByteRequest(int(first)) if first
+        else SuffixByteRequest(int(last)) if last
+        else None
+    )
+    store = app.state.store
+    buf = await store.get(key, prototype=default_buffer_prototype(), byte_range=byte_range)
+    if buf is None:
+        raise HTTPException(404, f"key '{key}' not found")
+    data = buf.to_bytes()
+    media = "application/json" if key.rsplit("/", 1)[-1] in META_KEYS else "application/octet-stream"
+    if byte_range is None:
+        return Response(data, media_type=media)
+    start = int(first) if first else await store.getsize(key) - len(data)
+    headers = {"Content-Range": f"bytes {start}-{start + len(data) - 1}/*"}
+    return Response(data, status_code=206, media_type=media, headers=headers)

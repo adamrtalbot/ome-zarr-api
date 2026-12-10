@@ -258,3 +258,47 @@ def test_client_xarray(live_http):
     coarse = image.levels[1].to_xarray()
     assert coarse.y.values[1] == 1.0 and coarse.shape == (2, 4, 20, 30)
     assert np.array_equal(coarse.sel(c=0, z=0).values, full[0, 0, ::2, ::2])
+
+
+def test_zarr_v3_only(client):
+    store = server.app.state.store
+    zarr.open_group(store, path="old", mode="w", zarr_format=2, attributes={"multiscales": [{}]})
+    assert client.get("/images/old").status_code == 422
+    assert client.get("/zarr/old/.zgroup").status_code == 404  # 404 so v3 readers' probes fall through
+
+    # a future zarr_format this zarr-python can't parse is a clear 422, not a 500
+    import json
+
+    from zarr.core.buffer import cpu
+    zarr.core.sync.sync(store.set("future/zarr.json", cpu.Buffer.from_bytes(
+        json.dumps({"zarr_format": 4, "node_type": "group"}).encode())))
+    r = client.get("/images/future")
+    assert r.status_code == 422 and "zarr_format" in r.json()["detail"]
+
+
+def test_cors(client):
+    client.post("/images", json={"name": "img", "shape": [64, 64], "axes": "yx"})
+    r = client.get("/zarr/img/zarr.json", headers={"origin": "https://neuroglancer-demo.appspot.com"})
+    assert r.headers["access-control-allow-origin"] == "*"
+    pre = client.options("/zarr/img/0/c/0/0", headers={
+        "origin": "https://example.org", "access-control-request-method": "GET",
+        "access-control-request-headers": "range"})
+    assert pre.status_code == 200 and "range" in pre.headers["access-control-allow-headers"].lower()
+
+
+def test_independent_reader_tensorstore(live_http):
+    """TensorStore (C++, no shared code with zarr-python) reads what this server writes, over plain HTTP."""
+    import tensorstore as ts
+
+    from ome_zarr_api import Client
+
+    base = str(live_http.base_url).rstrip("/")
+    image = Client(http=live_http).create(name="ts", axes="czyx", shape=[2, 3, 70, 90], chunks=[1, 1, 32, 32], levels=2)
+    full = np.random.default_rng(2).integers(0, 1000, size=image.shape, dtype="uint16")
+    image[...] = full
+
+    level0 = ts.open({"driver": "zarr3", "kvstore": f"{base}/zarr/ts/0/"}, read=True).result()
+    assert level0.shape == image.shape and level0.dtype.numpy_dtype == np.dtype("uint16")
+    assert np.array_equal(level0[1, 2, 10:50, 5:80].read().result(), full[1, 2, 10:50, 5:80])
+    level1 = ts.open({"driver": "zarr3", "kvstore": f"{base}/zarr/ts/1/"}, read=True).result()
+    assert np.array_equal(level1.read().result(), full[..., ::2, ::2])

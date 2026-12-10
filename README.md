@@ -2,7 +2,8 @@
 
 A small HTTP API for OME-Zarr images, plus a Python client. Create images, inspect them, change their shape and write regions with plain `POST`, `PUT`, `PATCH` and `DELETE` requests. Reads are zarr over HTTP: the server hands out its store's metadata and compressed chunks, and any zarr client, including the bundled one, opens an image from a URL. The same server runs on top of a local folder, S3 (or anything S3-compatible) or memory, chosen with one environment variable.
 
-> Experimental scratch project. No authentication.
+> [!WARNING]
+> **This is a vibe-coded proof of concept, not a real system.** It exists to test whether the idea has merit. There is no authentication, no production hardening, and nothing is tested beyond what this README says. Don't put data you care about behind it.
 
 ## Why
 
@@ -24,7 +25,7 @@ This API moves those concerns to the server:
 | Resize | each level by hand | one `PATCH` resizes all levels |
 | Storage backend | baked into every client | server config (`OZ_STORE`) |
 
-The server writes standard OME-Zarr (NGFF 0.5, Zarr v3) metadata, so direct readers can open the same images alongside the API. I have only checked this with zarr-python, not with napari, ome-zarr-py or Neuroglancer.
+The server writes standard OME-Zarr 0.5 on Zarr v3, so other readers can open the same images over HTTP. The tests open them with zarr-python and with TensorStore (Google's C++ implementation, which shares no code with zarr-python). napari, ome-zarr-py and Neuroglancer are untested.
 
 ## Quick start
 
@@ -54,8 +55,8 @@ OZ_STORE=s3://images \
 OZ_STORAGE_OPTIONS='{"key":"...","secret":"...","client_kwargs":{"endpoint_url":"http://localhost:9000"}}' \
 uv run uvicorn ome_zarr_api.server:app
 
-# Public OME-Zarr on AWS (Janelia COSEM, NGFF 0.4 / Zarr v2), read-only
-OZ_STORE=s3://janelia-cosem-datasets/jrc_hela-2/jrc_hela-2.zarr/recon-1/em \
+# Public OME-Zarr 0.5 on AWS (OME-Zarr Open SciVis), read-only; try the image "aneurism.ome.zarr"
+OZ_STORE=s3://ome-zarr-scivis/v0.5/96x2 \
 OZ_STORAGE_OPTIONS='{"anon":true}' OZ_READ_ONLY=1 \
 uv run uvicorn ome_zarr_api.server:app
 ```
@@ -86,23 +87,57 @@ The server consumes write bodies in pieces of about 32 MiB, cut at chunk boundar
 
 ### Reads: zarr over HTTP
 
-`GET /zarr/{key}` returns a store key as stored, so `http://host:8000/zarr/<image>` is a read-only zarr group. The Python client reads this way, and so does zarr-python directly:
+`GET /zarr/{key}` returns a store key as stored, so `http://host:8000/zarr/<image>` is a read-only zarr group.
+
+#### One URL, any zarr client
+
+Without the server, every reader needs to know where the data lives and hold credentials for it:
 
 ```python
-import zarr
-
-image = zarr.open_group("http://localhost:8000/zarr/cells", mode="r")
-tile = image["0"][0, 10, :256, :256]
+zarr.open_group("s3://lab-bucket/projects/2026/cells.ome.zarr", storage_options={"key": "...", "secret": "..."})
 ```
+
+With it, the data can sit on S3, GCS or a laptop, and every reader opens the same URL without credentials:
+
+```python
+url = "http://localhost:8000/zarr/cells"
+
+# zarr-python
+import zarr
+tile = zarr.open_group(url, mode="r")["0"][0, 10, :256, :256]
+
+# TensorStore: Google's C++ implementation, which shares no code with zarr-python
+import tensorstore as ts
+level0 = ts.open({"driver": "zarr3", "kvstore": f"{url}/0/"}).result()
+tile = level0[0, 10, :256, :256].read().result()
+
+# This package's client, which adds writes, validation and pyramid upkeep
+from ome_zarr_api import Client
+tile = Client("http://localhost:8000")["cells"][0, 10, :256, :256]
+```
+
+All three get the same pixels from the same compressed chunks. Moving the data to another bucket means changing `OZ_STORE` on the server; no reader changes. Every response carries CORS headers, so browser viewers can fetch chunks from another origin too.
 
 Chunks cross the wire compressed. On the test image (512x512 uint16 smooth gradient, four 256x256 chunks, zarr's default zstd), level 0 is 3,727 bytes of chunks against 524,288 bytes of raw pixels, about 140x less. The same shape with Gaussian noise (sigma 20) gave 274,291 bytes, about 1.9x less, and uniform random pixels gave 524,336 bytes, no saving. The saving depends on how well your data compresses.
 
 Tradeoffs:
 
-- Readers need zarr-python plus fsspec and aiohttp. The Python client depends on all three; a bare HTTP client can fetch keys but has to decode chunks itself.
+- Readers need a Zarr v3 client. The Python client brings zarr-python, fsspec and aiohttp; a bare HTTP client can fetch keys but has to decode chunks itself.
 - Reads skip the server's validation and see the stored bytes.
 - Anyone who can reach the server can read every key under `OZ_STORE`, not only OME-Zarr images.
 - The route answers single byte ranges, which sharded arrays use. Multi-range requests get the whole key.
+
+### Format contract
+
+- **Zarr v3 only, with OME-Zarr 0.5 metadata** (under the `ome` attribute). The server creates nothing else. `/images/...` answers `422` for a Zarr v2 image. `/zarr/...` answers `404` for v2 metadata keys, so v2 images can't be read through it. It has to be `404`: zarr clients probe those keys when opening v3 data, and treat `404` as "absent" but any other error as fatal.
+- **Reads are plain `GET` by key.** Single byte ranges return `206`. There is no directory listing, so readers open a known image URL instead of browsing.
+- **CORS:** any origin, with `Range` allowed and `Content-Range` exposed.
+
+**Future Zarr versions.** Zarr v3 has extension points for new codecs, data types and chunk grids, so most new features should arrive inside v3 rather than as a v4. If a v4 does appear, it would announce itself through `zarr_format` in `zarr.json`. Here is what would happen:
+
+- `/images/...` parses metadata with zarr-python. Until zarr-python understands the new version, it answers `422` and names the unparseable `zarr_format` (tested with `4`). Upgrading zarr-python fixes it.
+- `/zarr/...` passes bytes through without parsing them, so a v4 image would be served unchanged. Whether a reader can open it depends on that reader.
+- `POST /images` pins `zarr_format=3` in one place, so moving new images to a later version is a one-line change.
 
 ## Examples
 
@@ -178,7 +213,7 @@ from ome_zarr_api import ApiError
 try:
     oz.get("missing")
 except ApiError as e:
-    print(e.status, e.detail)   # 404 image 'missing' not found or not OME-Zarr
+    print(e.status, e.detail)   # 404 image 'missing' not found
 ```
 
 #### Large data: blocks, streaming and lazy arrays
@@ -241,7 +276,6 @@ uv run python -c "import json; from ome_zarr_api.server import app; print(json.d
 ## Design notes and limits
 
 - Python with FastAPI and zarr-python 3. zarr 3's API is async end to end, so a slow S3 read does not block other requests, and FastAPI generates the OpenAPI spec and Swagger UI from the code.
-- Creates NGFF 0.5 (Zarr v3) images. Reads NGFF 0.4 and 0.5.
 - Pyramid levels halve `y` and `x`. Level-0 writes update lower levels with nearest-neighbour subsampling. Writes to lower levels touch only that level.
 - Images whose levels don't follow that layout (many public datasets also halve `z`) still read and write, but level-0 writes leave lower levels untouched and `PATCH` returns `409`.
 - Writes take a per-image lock, because writes that cover part of a chunk read, modify and rewrite it. The lock only works within one process; several workers would need an external lock or chunk-aligned writes.
@@ -250,6 +284,10 @@ uv run python -c "import json; from ome_zarr_api.server import app; print(json.d
 - "Asynchronous" here means async I/O: every storage call is awaited, and many requests share one process. There is no job queue.
 - No auth, no rate limits, no maximum region size.
 - `to_dask()` and `to_xarray()` arrays wrap a zarr array over HTTP and pickle. I checked dask's process scheduler, not a distributed cluster.
+
+## Open questions
+
+- **Region reads for clients without zarr.** This branch removed `GET /images/{name}/levels/{level}/data`, which returned raw pixels to any HTTP client: curl, a web app, a language with no zarr library. Bring it back if thin clients matter more than having one read path. The cost is uncompressed pixels on the wire and decompression on the server.
 
 ## Prior art
 

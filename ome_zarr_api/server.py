@@ -11,6 +11,7 @@ from typing import Literal
 import numpy as np
 import zarr.api.asynchronous as za
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
 from zarr.abc.store import OffsetByteRequest, RangeByteRequest, SuffixByteRequest
 from zarr.core.buffer import default_buffer_prototype
 from zarr.storage import FsspecStore, LocalStore, MemoryStore
@@ -41,6 +42,14 @@ app = FastAPI(
     description="Create, inspect and write regions of OME-Zarr images over plain HTTP, and read them as "
     "zarr over HTTP at `/zarr/{key}`. Write bodies are raw C-order bytes.",
 )
+# Browser viewers (Neuroglancer, Viv, zarrita.js) fetch chunks cross-origin and send Range headers.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["Content-Length", "Content-Range", "Accept-Ranges", "X-Shape", "X-Dtype", "X-Region"],
+)
 app.state.store = make_store(STORE_URL, STORAGE_OPTIONS)
 # ponytail: per-image lock in one process; partial-chunk writes are read-modify-write.
 # Running several workers needs an external lock or chunk-aligned writes.
@@ -66,22 +75,29 @@ def level_shape(shape: list[int], axes: str, level: int) -> list[int]:
 
 
 def multiscales(attrs: dict) -> tuple[str, dict]:
-    """Return (version, first multiscale) for NGFF 0.5 (attrs['ome']) or 0.4 (top-level)."""
-    if "ome" in attrs:
-        return attrs["ome"].get("version", "?"), attrs["ome"]["multiscales"][0]
-    if "multiscales" in attrs:
-        ms = attrs["multiscales"][0]
-        return ms.get("version", "0.4"), ms
-    raise KeyError("no multiscales metadata")
+    """Return (version, first multiscale) from NGFF 0.5+ metadata, which lives under attrs['ome']."""
+    if "ome" not in attrs:
+        raise KeyError("no OME-Zarr 0.5+ multiscales metadata")
+    return attrs["ome"].get("version", "?"), attrs["ome"]["multiscales"][0]
+
+
+V3_ONLY = "this server needs Zarr v3 (OME-Zarr 0.5) images"
 
 
 async def open_image(name: str, mode: Literal["r", "r+"] = "r"):
     check_name(name)
     try:
         group = await za.open_group(app.state.store, path=name, mode=mode)
+    except FileNotFoundError as e:
+        raise HTTPException(404, f"image '{name}' not found") from e
+    except ValueError as e:  # e.g. a zarr_format this zarr-python release can't parse yet
+        raise HTTPException(422, f"image '{name}': unsupported zarr metadata ({e}); {V3_ONLY}") from e
+    if group.metadata.zarr_format < 3:
+        raise HTTPException(422, f"image '{name}' is Zarr v{group.metadata.zarr_format}; {V3_ONLY}")
+    try:
         version, ms = multiscales(group.attrs)
-    except (FileNotFoundError, KeyError) as e:
-        raise HTTPException(404, f"image '{name}' not found or not OME-Zarr") from e
+    except KeyError as e:
+        raise HTTPException(404, f"image '{name}' is not OME-Zarr 0.5+") from e
     return group, version, ms
 
 
@@ -330,6 +346,10 @@ async def write_region(name: str, level: int, request: Request, region: str | No
 async def zarr_key(key: str, request: Request):
     if any(part in ("", ".", "..") for part in key.split("/")):
         raise HTTPException(400, "invalid key")
+    if key.rsplit("/", 1)[-1] in META_KEYS - {"zarr.json"}:
+        # Zarr v2 metadata: hiding it makes v2 images unreadable through the view, at no cost per request.
+        # 404, not 4xx-other: zarr clients probe these keys when opening v3 data and treat 404 as "absent".
+        raise HTTPException(404, f"Zarr v2 metadata is not served; {V3_ONLY}")
     # Single byte ranges only (sharded arrays read their index and inner chunks this way);
     # anything else gets the whole key, which HTTP allows.
     m = re.fullmatch(r"bytes=(\d*)-(\d*)", request.headers.get("range", ""))

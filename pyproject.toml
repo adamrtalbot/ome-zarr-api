@@ -20,6 +20,7 @@ dependencies = [
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
+    "tensorstore>=0.1.87",
 ]
 
 [build-system]

@@ -178,7 +178,7 @@ uv run python -c "import json; from ome_zarr_api.server import app; print(json.d
 - Writes in pieces thinner than a chunk rewrite that chunk once per piece, so large writes across thick chunks repeat work.
 - Storage I/O is async, so a slow S3 read does not block other requests. There is no job queue.
 - No auth, no rate limits, no maximum region size.
-- S3 writes are untested.
+- Real S3 is untested. The tests run the same fsspec store code against local files; reads of a public S3 dataset work.
 - Readers are tested only with zarr-python and TensorStore. napari, ome-zarr-py and Neuroglancer are untested.
 - `to_dask()` and `to_xarray()` arrays pickle; tested with dask's process scheduler, not a distributed cluster.
 
